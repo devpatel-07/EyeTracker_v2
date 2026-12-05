@@ -27,37 +27,23 @@ class GazePoint:
     status: str
 
 
-# Builds rotation from one eye camera frame into the head frame. Each camera arm leaves the glasses at yaw_deg from
-# straight ahead and the camera faces back at its eye turned inward by the same angle. side_sign is +1 for the right
-# camera (turns toward the person's left) and -1 for the left camera - function
+# Builds the rotation from an eye camera's local frame into the shared head
+# frame. side_sign mirrors the mounting geometry for the two eye cameras.
 
 def camera_to_head_rotation(yaw_deg, pitch_deg, side_sign):
     yaw = math.radians(yaw_deg)
     pitch = math.radians(pitch_deg)
 
-    # Camera z axis looks back at the eye, turned inward by yaw and tilted up by pitch
     camera_z = np.array([
         -math.cos(yaw) * math.cos(pitch),
         side_sign * math.sin(yaw) * math.cos(pitch),
         math.sin(pitch),
     ])
-
-    # Camera y axis is image down, so it is the head frame down direction with any camera z part removed
     down = np.array([0.0, 0.0, -1.0])
     camera_y = down - np.dot(down, camera_z) * camera_z
     camera_y /= np.linalg.norm(camera_y)
-
     camera_x = np.cross(camera_y, camera_z)
     return np.column_stack((camera_x, camera_y, camera_z))
-
-
-# Estimates camera lens to eye center distance from glasses geometry. Used to sanity check pye3d eye depth - function
-
-def expected_eye_distance(ipd_mm, camera_separation_mm, yaw_deg):
-    side_offset_mm = (camera_separation_mm - ipd_mm) / 2.0
-    if side_offset_mm <= 0 or yaw_deg <= 0:
-        return None
-    return side_offset_mm / math.sin(math.radians(yaw_deg))
 
 
 # Finds how far along each gaze ray the two rays come closest to each other. Returns None for parallel rays - function
@@ -83,8 +69,8 @@ class GazeEstimator:
         self,
         ipd_mm,
         eye_height_mm,
-        camera_separation_mm,
         camera_yaw_deg,
+        right_camera_yaw_deg,
         camera_pitch_deg,
         tolerance_mm,
         min_distance_mm,
@@ -94,19 +80,18 @@ class GazeEstimator:
         self.right_eye_mm = np.array([0.0, -ipd_mm / 2.0, eye_height_mm])
         self.eye_midpoint_mm = np.array([0.0, 0.0, eye_height_mm])
 
-        self.left_rotation = camera_to_head_rotation(camera_yaw_deg, camera_pitch_deg, -1)
-        self.right_rotation = camera_to_head_rotation(camera_yaw_deg, camera_pitch_deg, 1)
+        self.left_rotation = camera_to_head_rotation(
+            camera_yaw_deg, camera_pitch_deg, -1
+        )
+        self.right_rotation = camera_to_head_rotation(
+            right_camera_yaw_deg, camera_pitch_deg, 1
+        )
 
         self.tolerance_mm = float(tolerance_mm)
         self.min_distance_mm = float(min_distance_mm)
         self.max_distance_mm = float(max_distance_mm)
-        self.expected_eye_distance_mm = expected_eye_distance(
-            ipd_mm,
-            camera_separation_mm,
-            camera_yaw_deg,
-        )
 
-    # Rotates one eye's pye3d gaze direction into the head frame - function
+    # Rotates a normalized raw pye3d direction into the shared head frame.
 
     def head_gaze_direction(self, estimate, rotation):
         direction = gaze_direction_from_eye_model(estimate)
@@ -117,12 +102,24 @@ class GazeEstimator:
     # Finds the gaze point where both gaze rays pass within the set tolerance of each other - function
 
     def estimate(self, left_estimate, right_estimate):
-        left_direction = self.head_gaze_direction(left_estimate, self.left_rotation)
-        right_direction = self.head_gaze_direction(right_estimate, self.right_rotation)
-        if left_direction is None or right_direction is None:
-            return GazePoint(False, None, None, None, "waiting for both eyes")
+        left_direction = self.head_gaze_direction(
+            left_estimate, self.left_rotation
+        )
+        right_direction = self.head_gaze_direction(
+            right_estimate, self.right_rotation
+        )
+        if left_direction is None and right_direction is None:
+            return GazePoint(False, None, None, None, "waiting for gaze vector")
+        if right_direction is None:
+            return GazePoint(
+                False, None, None, None, "left vector ready; right unavailable"
+            )
+        if left_direction is None:
+            return GazePoint(
+                False, None, None, None, "right vector ready; left unavailable"
+            )
 
-        # A gaze ray pointing backward means camera yaw/pitch presets or frame rotation presets are wrong
+        # A nonpositive head-frame x component points behind the wearer.
         if left_direction[0] <= 0 or right_direction[0] <= 0:
             return GazePoint(False, None, None, None, "gaze points backward")
 

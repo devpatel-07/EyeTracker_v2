@@ -106,6 +106,18 @@ def print_gaze_point(timestamp_s, gaze):
     )
 
 
+# Displays each eye's head-frame unit gaze vector independently. Either value
+# can be unavailable while the other is still reported.
+
+def print_gaze_vectors(timestamp_s, left_direction, right_direction):
+    print(
+        f"gaze_vectors t={timestamp_s:.3f}s "
+        f"left={_xyz(left_direction, 4)} "
+        f"right={_xyz(right_direction, 4)}",
+        flush=True,
+    )
+
+
 # Displays expected camera to eye distance once so it can be compared with the eye distance shown on each window - function
 
 def print_expected_eye_distance(distance_mm):

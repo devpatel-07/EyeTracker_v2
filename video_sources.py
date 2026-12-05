@@ -2,6 +2,7 @@
 
 import threading
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -191,6 +192,25 @@ class VideoFileSource:
         self.capture.release()
 
 
+# Repeats a still image as a continuous eye feed - class
+
+class ImageFileSource:
+    def __init__(self, image, side, flip):
+        self.side = side
+        self.frame = unmirror_frame(image, flip)
+        self.start_time = time.perf_counter()
+
+    def read(self):
+        timestamp_s = time.perf_counter() - self.start_time
+        return self.frame.copy(), timestamp_s
+
+    def preview_frame(self):
+        return self.frame.copy()
+
+    def release(self):
+        pass
+
+
 # Opens left and right eye videos and checks they have matching FPS - function
 
 def open_video_pair(left_path, right_path, flip):
@@ -208,3 +228,53 @@ def open_video_pair(left_path, right_path, flip):
         VideoFileSource(left_capture, "left", fps, flip),
         VideoFileSource(right_capture, "right", fps, flip),
     )
+
+
+# Opens one image or video as an eye source - function
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+
+
+def _open_file_source(path, side, flip):
+    if Path(path).suffix.lower() in IMAGE_EXTENSIONS:
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise RuntimeError(f"could not open {side} eye image: {path}")
+        return ImageFileSource(image, side, flip)
+
+    capture = open_video(path, side)
+    fps = float(capture.get(cv2.CAP_PROP_FPS))
+    if not np.isfinite(fps) or fps <= 0:
+        capture.release()
+        raise ValueError(f"{side} video must report a positive finite frame rate")
+    return VideoFileSource(capture, side, fps, flip)
+
+
+# Opens only the enabled image/video eye inputs. Disabled eyes use a dummy
+# source, matching the behavior of USB and stream modes.
+
+def open_video_sources(left_path, right_path, left_enabled, right_enabled, flip):
+    both_are_videos = (
+        left_enabled
+        and right_enabled
+        and Path(left_path).suffix.lower() not in IMAGE_EXTENSIONS
+        and Path(right_path).suffix.lower() not in IMAGE_EXTENSIONS
+    )
+    if both_are_videos:
+        return open_video_pair(left_path, right_path, flip)
+
+    left_source = (
+        _open_file_source(left_path, "left", flip)
+        if left_enabled
+        else DummyEyeSource("left")
+    )
+    try:
+        right_source = (
+            _open_file_source(right_path, "right", flip)
+            if right_enabled
+            else DummyEyeSource("right")
+        )
+    except Exception:
+        left_source.release()
+        raise
+    return left_source, right_source

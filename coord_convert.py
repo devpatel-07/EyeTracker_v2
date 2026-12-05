@@ -128,6 +128,37 @@ def vector_to_base_camera(
     return tuple(float(x) for x in v_cam)
 
 
+def eye_origins_to_base_camera(
+    aruco_position_mm,
+    roll_deg,
+    pitch_deg,
+    yaw_deg,
+    left_offset_mm,
+    right_offset_mm,
+):
+    """Treats the ArUco position as the midpoint between the eyes and returns
+    the left and right eye origins in the base-camera coordinate frame."""
+    midpoint_cam = np.asarray(aruco_position_mm, dtype=float)
+    r_cam_marker = aruco_to_camera_matrix(
+        0, 0, 0, roll_deg, pitch_deg, yaw_deg
+    )[:3, :3]
+
+    # Head-frame +y points toward the wearer's left. Convert each midpoint-to-eye
+    # offset through the same head -> marker -> base-camera rotations as gaze.
+    left_offset_head = np.array([0.0, float(left_offset_mm), 0.0])
+    right_offset_head = np.array([0.0, -float(right_offset_mm), 0.0])
+    left_origin_cam = (
+        midpoint_cam + r_cam_marker @ (HEAD_TO_ARUCO_ROTATION @ left_offset_head)
+    )
+    right_origin_cam = (
+        midpoint_cam + r_cam_marker @ (HEAD_TO_ARUCO_ROTATION @ right_offset_head)
+    )
+    return (
+        tuple(float(value) for value in left_origin_cam),
+        tuple(float(value) for value in right_origin_cam),
+    )
+
+
 def log_live_gaze_vectors(
     filepath,
     left_vector_head,
@@ -138,6 +169,8 @@ def log_live_gaze_vectors(
     roll_deg,
     pitch_deg,
     yaw_deg,
+    left_eye_offset_mm,
+    right_eye_offset_mm,
     mode="w",
 ):
     """
@@ -147,11 +180,12 @@ def log_live_gaze_vectors(
     the file once per frame. Pass a different mode only when history is wanted.
 
     Logged data:
-      1. Left eye gaze vector in head frame (x forward, y left, z up)
-      2. Right eye gaze vector in head frame (x forward, y left, z up)
+      1. Left eye gaze vector transformed into the shared head frame
+      2. Right eye gaze vector transformed into the shared head frame
       3. Left eye gaze vector transformed to base camera frame
       4. Right eye gaze vector transformed to base camera frame
-      5. ArUco marker position relative to base camera (x_mm, y_mm, z_mm)
+      5. Left and right gaze-ray origins relative to the base camera
+      6. ArUco marker / eye-midpoint position relative to the base camera
     """
     if left_vector_head is not None:
         left_cam = vector_to_base_camera(left_vector_head, roll_deg, pitch_deg, yaw_deg)
@@ -169,6 +203,16 @@ def log_live_gaze_vectors(
         rh_str = "None"
         rc_str = "None"
 
+    left_origin_cam, right_origin_cam = eye_origins_to_base_camera(
+        (x_mm, y_mm, z_mm),
+        roll_deg,
+        pitch_deg,
+        yaw_deg,
+        left_eye_offset_mm,
+        right_eye_offset_mm,
+    )
+    left_origin_str = ", ".join(f"{value:.2f}" for value in left_origin_cam)
+    right_origin_str = ", ".join(f"{value:.2f}" for value in right_origin_cam)
     aruco_pos_str = f"{x_mm:.2f}, {y_mm:.2f}, {z_mm:.2f}"
 
     line = (
@@ -176,6 +220,8 @@ def log_live_gaze_vectors(
         f"right_vector_head=[{rh_str}] | "
         f"left_vector_cam=[{lc_str}] | "
         f"right_vector_cam=[{rc_str}] | "
+        f"left_origin_cam_mm=[{left_origin_str}] | "
+        f"right_origin_cam_mm=[{right_origin_str}] | "
         f"aruco_pos_mm=[{aruco_pos_str}]\n"
     )
 
@@ -190,5 +236,7 @@ def log_live_gaze_vectors(
         "right_vector_head": right_vector_head,
         "left_vector_cam": left_cam if left_vector_head is not None else None,
         "right_vector_cam": right_cam if right_vector_head is not None else None,
+        "left_origin_cam_mm": left_origin_cam,
+        "right_origin_cam_mm": right_origin_cam,
         "aruco_pos_mm": (x_mm, y_mm, z_mm),
     }

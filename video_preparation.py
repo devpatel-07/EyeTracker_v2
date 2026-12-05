@@ -11,13 +11,13 @@ import cv2
 from calibration import VALID_ROTATIONS
 
 
-# Selects eye video when video path is not already provided - function
+# Selects an eye image or video when a path is not already provided - function
 
-def select_eye_video(video_path, side):
-    if video_path is not None:
-        path = Path(video_path).expanduser().resolve()
+def select_eye_media(media_path, side):
+    if media_path is not None:
+        path = Path(media_path).expanduser().resolve()
         if not path.is_file():
-            raise FileNotFoundError(f"{side} eye video not found: {path}")
+            raise FileNotFoundError(f"{side} eye input file not found: {path}")
         return path
 
     root = Tk()
@@ -25,8 +25,10 @@ def select_eye_video(video_path, side):
     try:
         root.update()
         selected = filedialog.askopenfilename(
-            title=f"Select {side} eye video",
+            title=f"Select {side} eye image or video",
             filetypes=[
+                ("Eye images and videos", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.mp4 *.avi *.mov *.mkv"),
+                ("Image files", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
                 ("Video files", "*.mp4 *.avi *.mov *.mkv"),
                 ("All files", "*.*"),
             ],
@@ -119,7 +121,7 @@ def setup_rotation_gui(
     def update_panel(key, title, frame, roi, show_roi):
         preview = rotate_frame(frame, rotations[key]).copy()
         if show_roi:
-            x, y, width, height = (int(value) for value in roi)
+            x, y, width, height = (int(value) for value in resolve_roi(roi, preview))
             cv2.rectangle(
                 preview,
                 (x, y),
@@ -215,6 +217,15 @@ def rotate_frame(frame, rotation):
     if rotation == "none":
         return frame
     raise ValueError(f"unsupported frame rotation: {rotation}")
+
+
+# Returns the ROI as (x, y, width, height). A None ROI means the whole frame - function
+
+def resolve_roi(roi, frame):
+    if roi is None:
+        height, width = frame.shape[:2]
+        return (0, 0, width, height)
+    return roi
 
 
 # Reads video dimensions from a frame and calculates video dimensions after ROI rotation - function
