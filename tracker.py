@@ -38,7 +38,32 @@ def detector_parameters():
     return params
 
 
-def detector():
+class SingleMarkerDetector:
+    """Seeks one marker of the 4x4 dictionary and nothing else.
+
+    OpenCV reports a marker's index in the dictionary it searched, so a one-marker dictionary would report id 0.
+    The id is mapped back to the real marker id, so callers see the same ids as with the full dictionary.
+    """
+
+    def __init__(self, marker_id):
+        full = cv2.aruco.getPredefinedDictionary(DICT)
+        if not 0 <= marker_id < full.bytesList.shape[0]:
+            raise ValueError(f'marker id {marker_id} is not in the 4x4 dictionary')
+        only = cv2.aruco.Dictionary(full.bytesList[marker_id:marker_id + 1].copy(), full.markerSize, full.maxCorrectionBits)
+        self.marker_id = marker_id
+        self._detector = cv2.aruco.ArucoDetector(only, detector_parameters())
+
+    def detectMarkers(self, image):
+        corners, ids, rejected = self._detector.detectMarkers(image)
+        if ids is not None:
+            ids = np.full_like(ids, self.marker_id)
+        return corners, ids, rejected
+
+
+def detector(marker_id=None):
+    """Full 4x4 dictionary detector, or one that only seeks marker_id when it is given."""
+    if marker_id is not None:
+        return SingleMarkerDetector(int(marker_id))
     return cv2.aruco.ArucoDetector(
         cv2.aruco.getPredefinedDictionary(DICT), detector_parameters()
     )
@@ -315,7 +340,7 @@ def track(args):
             writer.writerow(['unix_time_s', 'elapsed_s', 'detected', 'id', 'calibrated',
                              'x_mm', 'y_mm', 'z_mm', 'distance_mm', 'roll_deg', 'pitch_deg',
                              'yaw_deg', 'rx_rad', 'ry_rad', 'rz_rad', 'reprojection_rms_px'])
-        detect = detector()
+        detect = detector(args.id)
         detection_shape = downsample_gray(frame, args.detection_scale).shape
         deblurrer = Deblurrer(detection_shape)
         start = time.monotonic()

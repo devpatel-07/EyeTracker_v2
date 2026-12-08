@@ -10,14 +10,17 @@ import torch.nn as nn
 from torch.torch_version import TorchVersion
 
 
-# Fixed image scale for the 1920×1080 eye-camera setup. Enlarging an ROI
-# exposes more of this image to the detector without shrinking the pupil.
+# Fixed image scale for the 1920×1080 eye-camera setup. The ROI only
+# filters results in frame coordinates.
 DETECTION_SCALE = 192.0 / 698.0
 # Near-round pupils in the reference recordings have a ~225 px major axis.
 # At a nominal 4 mm, that is ~56 px/mm. Bound a 2–8 mm pupil and
 # allow a minor/major ratio down to 0.35 at the lower end.
 MIN_PUPIL_AREA_PX = 3500
 MAX_PUPIL_AREA_PX = 160000
+SEARCH_MISSES_BEFORE_SCAN = 3
+SEARCH_MIN_CONFIDENCE = 0.60
+MODEL_STRIDE = 8  # TinyUNet has three stride-2 pooling layers.
 
 
 class _ConvBlock(nn.Module):
@@ -75,61 +78,70 @@ class PupilObservation:
     confidence: float
 
 
+@dataclass
+class PupilSearch:
+    """Search window state for one eye, in downsampled image pixels."""
+    frame_size: tuple[int, int] | None = None
+    origin: tuple[int, int] | None = None
+    misses: int = 0
+    scan_origins: tuple[tuple[int, int], ...] = ()
+
+    def reset(self):
+        self.frame_size = self.origin = None
+        self.misses = 0
+        self.scan_origins = ()
+
+
 def _tile_positions(length, tile_size):
     last = length - tile_size
     step = max(1, 3 * tile_size // 4)
     return [*range(0, last, step), last]
 
 
-def generate_probability_map(model, frame, roi, input_size, device):
-    """Run overlapping model tiles on a fixed grid in camera-frame coordinates."""
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-    height, width = gray.shape
-    scaled_width = max(1, round(width * DETECTION_SCALE))
-    scaled_height = max(1, round(height * DETECTION_SCALE))
-    scaled = cv2.resize(gray, (scaled_width, scaled_height), interpolation=cv2.INTER_AREA)
-    tile_width, tile_height = input_size
-    pad_x = max(0, tile_width - scaled_width)
-    pad_y = max(0, tile_height - scaled_height)
-    scaled = cv2.copyMakeBorder(
-        scaled, pad_y // 2, pad_y - pad_y // 2, pad_x // 2, pad_x - pad_x // 2,
-        cv2.BORDER_REPLICATE,
+def _center_tile(center, tile_size, image_size):
+    origin = round((center - tile_size / 2) / MODEL_STRIDE) * MODEL_STRIDE
+    return max(0, min(image_size - tile_size, origin))
+
+
+def _prepare_search(search, frame_size, image_size, tile_size):
+    if search.frame_size == frame_size:
+        return
+    image_width, image_height = image_size
+    tile_width, tile_height = tile_size
+    search.reset()
+    search.frame_size = frame_size
+    # Start above the frame midpoint, then scan other areas if needed.
+    search.origin = (
+        _center_tile(image_width / 2, tile_width, image_width),
+        _center_tile(min(image_height * 0.4, tile_height * 0.75), tile_height, image_height),
     )
-
-    x, y, roi_width, roi_height = roi
-    # Include interpolation neighbors so the ROI cannot change predictions at its edge.
-    left = x * scaled_width / width + pad_x // 2 - 1
-    top = y * scaled_height / height + pad_y // 2 - 1
-    right = (x + roi_width) * scaled_width / width + pad_x // 2 + 1
-    bottom = (y + roi_height) * scaled_height / height + pad_y // 2 + 1
-    positions = [
-        (tx, ty)
-        for ty in _tile_positions(scaled.shape[0], tile_height)
-        for tx in _tile_positions(scaled.shape[1], tile_width)
-        if tx < right and tx + tile_width > left and ty < bottom and ty + tile_height > top
+    ox, oy = search.origin
+    origins = [
+        (x, y) for y in _tile_positions(image_height, tile_height)
+        for x in _tile_positions(image_width, tile_width)
     ]
-    tiles = np.stack([
-        scaled[ty:ty + tile_height, tx:tx + tile_width] for tx, ty in positions
-    ])
-    tensor = torch.from_numpy(tiles.astype(np.float32) / 255.0)[:, None].to(device)
-    with torch.inference_mode():
-        probabilities = torch.sigmoid(model(tensor))[:, 0].cpu().numpy()
+    search.scan_origins = tuple(sorted(origins, key=lambda p: (p[0] - ox) ** 2 + (p[1] - oy) ** 2))
 
-    # Give predictions near the center of each tile more weight.
-    weights_x = np.maximum(np.hanning(tile_width), 0.02)
-    weights_y = np.maximum(np.hanning(tile_height), 0.02)
-    weights = np.outer(weights_y, weights_x).astype(np.float32)
-    total = np.zeros(scaled.shape, dtype=np.float32)
-    coverage = np.zeros_like(total)
-    for (tx, ty), probability in zip(positions, probabilities):
-        region = np.s_[ty:ty + tile_height, tx:tx + tile_width]
-        total[region] += probability * weights
-        coverage[region] += weights
-    np.divide(total, coverage, out=total, where=coverage > 0)
-    unpadded = total[pad_y // 2:pad_y // 2 + scaled_height,
-                     pad_x // 2:pad_x // 2 + scaled_width]
-    full_probability = cv2.resize(unpadded, (width, height), interpolation=cv2.INTER_LINEAR)
-    return full_probability[y:y + roi_height, x:x + roi_width]
+
+def _update_search(search, observation, image_size, tile_size, scale, padding):
+    if observation.confidence < SEARCH_MIN_CONFIDENCE:
+        search.misses += 1
+        index = search.misses - SEARCH_MISSES_BEFORE_SCAN
+        if index >= 0:
+            search.origin = search.scan_origins[index % len(search.scan_origins)]
+        return
+
+    search.misses = 0
+    center, axes, _ = observation.ellipse
+    next_origin = list(search.origin)
+    for axis, (coordinate, origin, tile, size, factor, pad) in enumerate(zip(
+        center, search.origin, tile_size, image_size, scale, padding,
+    )):
+        center_in_image = (coordinate + 0.5) * factor - 0.5 + pad
+        margin = min(tile / 3, max(axes) * factor / 2 + 16)
+        if center_in_image - origin < margin or origin + tile - center_in_image < margin:
+            next_origin[axis] = _center_tile(center_in_image, tile, size)
+    search.origin = tuple(next_origin)
 
 
 # Converts probability map into binary pupil mask using confidence threshold - function
@@ -219,7 +231,7 @@ class PupilDetector:
 
     # Organizes pupil detection operations and returns pupil observation - function
 
-    def detect(self, frame, roi_rect):
+    def detect(self, frame, roi_rect, search=None):
         frame_height, frame_width = frame.shape[:2]
         x, y, width, height = (int(value) for value in roi_rect)
         if x < 0 or y < 0 or width <= 0 or height <= 0:
@@ -229,17 +241,61 @@ class PupilDetector:
                 f"ROI {roi_rect} does not fit frame {(frame_width, frame_height)}"
             )
 
-        probability = generate_probability_map(
-            self.model, frame, (x, y, width, height), self.input_size, self.device,
+        if search is None:
+            search = PupilSearch()
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        scaled_width = max(1, round(frame_width * DETECTION_SCALE))
+        scaled_height = max(1, round(frame_height * DETECTION_SCALE))
+        scaled = cv2.resize(gray, (scaled_width, scaled_height), interpolation=cv2.INTER_AREA)
+        tile_width, tile_height = self.input_size
+        pad_x = max(0, tile_width - scaled_width)
+        pad_y = max(0, tile_height - scaled_height)
+        left_pad, top_pad = pad_x // 2, pad_y // 2
+        scaled = cv2.copyMakeBorder(
+            scaled, top_pad, pad_y - top_pad, left_pad, pad_x - left_pad, cv2.BORDER_REPLICATE,
+        )
+        image_size = (scaled.shape[1], scaled.shape[0])
+        _prepare_search(search, (frame_width, frame_height), image_size, self.input_size)
+        tx, ty = search.origin
+        tile = scaled[ty:ty + tile_height, tx:tx + tile_width]
+        tensor = torch.from_numpy(tile.astype(np.float32) / 255.0)[None, None].to(self.device)
+        with torch.inference_mode():
+            prediction = torch.sigmoid(self.model(tensor))[0, 0].cpu().numpy()
+
+        # Map only the observed tile pixels into the full-resolution coordinate system.
+        # The mapping is anchored to the camera frame and is independent of the ROI.
+        sx, sy = scaled_width / frame_width, scaled_height / frame_height
+        tx, ty = tx - left_pad, ty - top_pad
+        left = max(0, int(np.floor(tx / sx)))
+        top = max(0, int(np.floor(ty / sy)))
+        right = min(frame_width, int(np.ceil((tx + tile_width) / sx)))
+        bottom = min(frame_height, int(np.ceil((ty + tile_height) / sy)))
+        transform = np.array([
+            [sx, 0, (left + 0.5) * sx - 0.5 - tx],
+            [0, sy, (top + 0.5) * sy - 0.5 - ty],
+        ])
+        probability = cv2.warpAffine(
+            prediction, transform, (right - left, bottom - top),
+            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE,
         )
         mask = create_pupil_mask(probability, self.mask_threshold)
-        best = PupilObservation(None, True, 0.0)
+        best = best_in_roi = PupilObservation(None, True, 0.0)
         for contour in select_pupil_contours(mask, self.min_area_px, self.max_area_px):
-            local_ellipse, full_ellipse = fit_pupil_ellipse(contour, (x, y))
+            local_ellipse, full_ellipse = fit_pupil_ellipse(contour, (left, top))
             confidence = calculate_pupil_confidence(probability, mask, contour, local_ellipse)
+            observation = PupilObservation(full_ellipse, False, confidence)
             if confidence > best.confidence:
-                best = PupilObservation(full_ellipse, False, confidence)
-        return best
+                best = observation
+            cx, cy, cw, ch = cv2.boundingRect(contour)
+            if (
+                x < left + cx and left + cx + cw < x + width
+                and y < top + cy and top + cy + ch < y + height
+                and confidence > best_in_roi.confidence
+            ):
+                best_in_roi = observation
+        # A narrower ROI can exclude a result, but it does not steer the next tile.
+        _update_search(search, best, image_size, self.input_size, (sx, sy), (left_pad, top_pad))
+        return best_in_roi
 
 
 # Loads TinyUNet checkpoint and warms model before Frame Loop - function

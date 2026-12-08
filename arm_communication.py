@@ -28,7 +28,7 @@ def open_connection():
 
     # DTR/RTS are set low before opening so the ESP32 auto-reset circuit is not triggered
     esp32 = serial.Serial()
-    esp32.port = "COM3"
+    esp32.port = "/dev/cu.usbserial-0001"
     esp32.baudrate = 115200
     esp32.timeout = 1
     esp32.dtr = False

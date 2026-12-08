@@ -1,5 +1,6 @@
 # Import dependencies
 
+from collections import deque
 from dataclasses import dataclass
 import math
 import time
@@ -113,6 +114,38 @@ def _pye3d_ellipse(ellipse):
     }
 
 
+# Flags split-second pupil confidence dips so the previous estimate can be held - class
+
+class ConfidenceDipFilter:
+    def __init__(self, window=60, sigmas=4.0, min_samples=15, min_std=0.02, max_hold=10):
+        self.history = deque(maxlen=window)
+        self.sigmas = sigmas
+        self.min_samples = min_samples
+        self.min_std = min_std
+        self.max_hold = max_hold
+        self.held = 0
+
+    def reset(self):
+        self.history.clear()
+        self.held = 0
+
+    # True if confidence is below mean - sigmas * std of the last window frames. Dips are kept out of
+    # the history, and a dip lasting more than max_hold frames is accepted as real - function
+
+    def is_dip(self, confidence):
+        confidence = float(confidence)
+        if len(self.history) >= self.min_samples and self.held < self.max_hold:
+            values = np.fromiter(self.history, dtype=np.float64)
+            if confidence < values.mean() - self.sigmas * max(values.std(), self.min_std):
+                self.held += 1
+                return True
+        if self.held >= self.max_hold:
+            self.history.clear()  # sustained drop is real: relearn the baseline from here
+        self.held = 0
+        self.history.append(confidence)
+        return False
+
+
 # Creates one pye3d eye model estimator - class
 
 class EyeModelEstimator:
@@ -162,6 +195,17 @@ class EyeModelEstimator:
         self.detector.reset()
         self.last_timestamp = None
         self.last_ellipse = None
+
+    # Freezes the pye3d long-term eye sphere so the eye center stops moving - property
+    # (reset() rebuilds the detector, which also unlocks it)
+
+    @property
+    def eye_center_locked(self):
+        return self.detector.is_long_term_model_frozen
+
+    @eye_center_locked.setter
+    def eye_center_locked(self, locked):
+        self.detector.is_long_term_model_frozen = bool(locked)
 
     def _is_geometric_outlier(self, ellipse, timestamp_s):
         if self.last_ellipse is None:

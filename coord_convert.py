@@ -177,6 +177,12 @@ def vector_to_base_camera(
     return tuple(float(x) for x in v_cam)
 
 
+def base_camera_direction_to_head(direction_cam, roll_deg, pitch_deg, yaw_deg):
+    """Inverse of vector_to_base_camera: express a base-camera direction in the head frame."""
+    r_cam_marker = aruco_to_camera_matrix(0, 0, 0, roll_deg, pitch_deg, yaw_deg)[:3, :3]
+    return HEAD_TO_ARUCO_ROTATION.T @ (r_cam_marker.T @ np.asarray(direction_cam, dtype=float))
+
+
 def eye_origins_to_base_camera(
     aruco_position_mm,
     roll_deg,

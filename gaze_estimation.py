@@ -46,6 +46,23 @@ def camera_to_head_rotation(yaw_deg, pitch_deg, side_sign):
     return np.column_stack((camera_x, camera_y, camera_z))
 
 
+# Finds the camera yaw that turns a raw eye-camera direction closest to a target head-frame direction.
+# Returns (yaw_deg, remaining_error_deg) - function
+
+def calibrate_camera_yaw(raw_direction, target_head, pitch_deg, side_sign, limit_deg=90.0):
+    raw = np.asarray(raw_direction, dtype=float)
+    target = np.asarray(target_head, dtype=float)
+    target = target / np.linalg.norm(target)
+
+    def error(yaw):
+        vector = camera_to_head_rotation(yaw, pitch_deg, side_sign) @ raw
+        return math.degrees(math.acos(np.clip(np.dot(vector, target) / np.linalg.norm(vector), -1.0, 1.0)))
+
+    coarse = min(np.arange(-limit_deg, limit_deg + 0.01, 0.5), key=error)
+    fine = min(np.arange(coarse - 0.5, coarse + 0.5 + 1e-9, 0.01), key=error)
+    return float(fine), error(fine)
+
+
 # Finds how far along each gaze ray the two rays come closest to each other. Returns None for parallel rays - function
 
 def closest_ray_steps(left_origin, left_direction, right_origin, right_direction):

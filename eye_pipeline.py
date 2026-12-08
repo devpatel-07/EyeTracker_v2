@@ -15,15 +15,16 @@ import numpy as np
 from calibration import CameraCalibration, VALID_ROTATIONS
 from combined_viewer_3d import arm_command_target
 from data_logger import DataLogger
-from eye_model_estimation import EyeModelEstimator, gaze_direction_from_eye_model
+from eye_model_estimation import ConfidenceDipFilter, EyeModelEstimator, gaze_direction_from_eye_model
 from feature_output import (
     create_output_frame,
     print_frame_features,
     print_gaze_point,
     print_gaze_vectors,
 )
-from gaze_estimation import GazeEstimator
-from pupil_detection import load_pupil_detector
+from collections import deque
+from gaze_estimation import GazeEstimator, calibrate_camera_yaw, camera_to_head_rotation
+from pupil_detection import PupilSearch, load_pupil_detector
 from video_preparation import (
     frame_dimensions,
     resolve_roi,
@@ -35,7 +36,7 @@ from video_preparation import (
 from arm_communication import ARM_TARGET_PATH, send_arm_target_file, write_arm_target_file
 from video_sources import DirectWebcamSource, DummyEyeSource, EyeStream, VideoFileSource, open_video_sources
 from debug_tools.profiler import Profiler
-from coord_convert import log_live_gaze_vectors
+from coord_convert import base_camera_direction_to_head, log_live_gaze_vectors
 import tracker
 
 
@@ -60,8 +61,8 @@ ENABLE_LEFT_EYE = True
 ENABLE_RIGHT_EYE = True
 
 # Direct USB camera index presets. Only used when EYE_CAMERA_MODE = "usb"
-LEFT_CAMERA_INDEX = None
-RIGHT_CAMERA_INDEX = 0
+LEFT_CAMERA_INDEX = 1
+RIGHT_CAMERA_INDEX = 2
 
 
 # Live stream preset variables. Each webcam_stream.py must already be running before eye_pipeline is run
@@ -80,12 +81,12 @@ LEFT_VIDEO_PATH = r"/Users/saidirisina/Downloads/2026-11-02 19-18-49_eye.mp4"
 RIGHT_VIDEO_PATH = None
 
 
-# Upright landscape input by default. ROIs are (x, y, width, height)
-# in processed pixels, or None to search the whole frame.
+# Mirrored eye ROIs for upright 1920×1080 frames, with room for gaze
+# travel and camera fit. Values are (x, y, width, height), or None for the whole frame. (600, 40, 1080, 720)
 LEFT_ROI = None
 LEFT_FRAME_ROTATION = "none"
 LEFT_CALIBRATION_ROTATION = "none"
-
+# (240, 40, 1080, 720)
 RIGHT_ROI = None
 RIGHT_FRAME_ROTATION = "none"
 RIGHT_CALIBRATION_ROTATION = "none"
@@ -97,7 +98,7 @@ RIGHT_CALIBRATION_PATH = HERE / "camera_calibration.npz"
 
 # Pupil detection and pye3d preset variables
 MODEL_PATH = HERE / "models" / "finetuned_2026-08-25" / "pupil_unet_best.pt"
-DEVICE = "auto"
+DEVICE = "mps"
 MASK_THRESHOLD = 0.5
 MIN_CONFIDENCE = 0.60
 
@@ -113,8 +114,8 @@ LEFT_EYE_OFFSET_FROM_ARUCO_MM = IPD_MM / 2.0
 RIGHT_EYE_OFFSET_FROM_ARUCO_MM = IPD_MM / 2.0
 
 # Eye-camera mounting rotation into the shared head frame.
-CAMERA_YAW_DEG = 35  # left eye camera (default 35.0)
-RIGHT_CAMERA_YAW_DEG = 35  # right eye camera (default 35.0)
+CAMERA_YAW_DEG = 25  # left eye camera (default 35.0)
+RIGHT_CAMERA_YAW_DEG = 25  # right eye camera (default 35.0)
 CAMERA_PITCH_DEG = 0.0
 
 
@@ -136,7 +137,7 @@ ENABLE_BASE_CAM_TRACKER = True
 # The ArUco base camera has its own source mode, separate from the eye cameras.
 # Currently the tracker accepts a directly connected USB camera only.
 BASE_CAMERA_MODE = "usb"
-BASE_CAM_INDEX = 1
+BASE_CAM_INDEX = 0
 BASE_CAM_WIDTH = 1920
 BASE_CAM_HEIGHT = 1080
 BASE_CALIBRATION_PATH = HERE / "base_camera_calibration.npz"
@@ -338,7 +339,7 @@ def run_pipeline(playback=None):
                     base_matrix, base_distortion = tracker.camera_model(
                         BASE_CALIBRATION_PATH, (BASE_CAM_WIDTH, BASE_CAM_HEIGHT)
                     )
-                    aruco_detector = tracker.detector()
+                    aruco_detector = tracker.detector(ARUCO_MARKER_ID)
                 elif not base_cap.isOpened():
                     print(f"Warning: Base camera index {BASE_CAM_INDEX} could not be opened.")
                     base_cap = None
@@ -443,6 +444,10 @@ def process_frame_loop(
     aruco_deblurrer = None
     left_enabled = left_eye_model is not None
     right_enabled = right_eye_model is not None
+    left_search, right_search = PupilSearch(), PupilSearch()
+    left_dip_filter, right_dip_filter = ConfidenceDipFilter(), ConfidenceDipFilter()
+    left_estimate = right_estimate = None
+    recent_raw = {"left": deque(maxlen=15), "right": deque(maxlen=15)}
     previous_left_roi = previous_right_roi = None
     if left_enabled:
         cv2.namedWindow("Left Eye", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
@@ -473,6 +478,11 @@ def process_frame_loop(
                 right_source.rewind()
                 left_eye_model.reset()
                 right_eye_model.reset()
+                left_dip_filter.reset()
+                right_dip_filter.reset()
+                left_estimate = right_estimate = None
+                left_search.reset()
+                right_search.reset()
                 frame_index = 0
                 print("Replaying both eye recordings from frame 0.", flush=True)
                 continue
@@ -504,12 +514,16 @@ def process_frame_loop(
         right_roi = resolve_roi(playback.right_roi if playback is not None else RIGHT_ROI, right_frame)
         if left_enabled and previous_left_roi is not None and left_roi != previous_left_roi:
             left_eye_model.reset()
+            left_dip_filter.reset()
+            left_estimate = None
         if right_enabled and previous_right_roi is not None and right_roi != previous_right_roi:
             right_eye_model.reset()
+            right_dip_filter.reset()
+            right_estimate = None
         previous_left_roi, previous_right_roi = left_roi, right_roi
 
-        left_pupil = pupil_detector.detect(left_frame, left_roi) if left_enabled else None
-        right_pupil = pupil_detector.detect(right_frame, right_roi) if right_enabled else None
+        left_pupil = pupil_detector.detect(left_frame, left_roi, left_search) if left_enabled else None
+        right_pupil = pupil_detector.detect(right_frame, right_roi, right_search) if right_enabled else None
 
         profiler.checkpoint("Pupil Detection")
 
@@ -526,8 +540,12 @@ def process_frame_loop(
 
         profiler.checkpoint("Pupil Undistortion")
 
+        # A sudden pupil confidence dip (> 4 std below the last 60 frames) keeps the previous frame's estimate
+        left_dip = left_enabled and left_dip_filter.is_dip(left_pupil.confidence) and left_estimate is not None
+        right_dip = right_enabled and right_dip_filter.is_dip(right_pupil.confidence) and right_estimate is not None
+
         left_estimate = (
-            left_eye_model.update(
+            left_estimate if left_dip else left_eye_model.update(
                 left_corrected_ellipse,
                 left_pupil.confidence,
                 left_timestamp_s,
@@ -537,7 +555,7 @@ def process_frame_loop(
             else None
         )
         right_estimate = (
-            right_eye_model.update(
+            right_estimate if right_dip else right_eye_model.update(
                 right_corrected_ellipse,
                 right_pupil.confidence,
                 right_timestamp_s,
@@ -546,6 +564,11 @@ def process_frame_loop(
             if right_enabled
             else None
         )
+
+        for side, estimate, dip in (("left", left_estimate, left_dip), ("right", right_estimate, right_dip)):
+            raw = None if dip else gaze_direction_from_eye_model(estimate)
+            if raw is not None:
+                recent_raw[side].append(raw)
 
         profiler.checkpoint("Eye Model Update")
 
@@ -571,6 +594,7 @@ def process_frame_loop(
         # Track ArUco marker from base camera and log vectors
         base_display_frame = None
         arm_snapshot = None
+        marker_angles = None
         if base_cap is not None and aruco_detector is not None:
             ok, base_frame = base_cap.read()
             if ok and base_frame is not None:
@@ -628,6 +652,7 @@ def process_frame_loop(
                             error, rvec, tvec = pose
                             xyz = tvec.ravel()
                             angles = tracker.euler_degrees(cv2.Rodrigues(rvec)[0])
+                            marker_angles = tuple(float(a) for a in angles)
                             cv2.drawFrameAxes(
                                 base_display_frame,
                                 base_matrix,
@@ -743,6 +768,39 @@ def process_frame_loop(
         if key & 0xFF == ord("q"):
             print(f"Pipeline stopped at frame {frame_index}: 'q' pressed")
             break
+
+        # 'i': the person is staring at the base camera, so set each eye's yaw so its ray points at the camera
+        if key & 0xFF == ord("i"):
+            if arm_snapshot is None or marker_angles is None:
+                print("Yaw calibration needs the ArUco marker visible this frame.")
+            else:
+                results = {}
+                for side, sign in (("left", -1), ("right", 1)):
+                    origin = arm_snapshot.get(f"{side}_origin_cam_mm")
+                    if origin is None or len(recent_raw[side]) < 5:
+                        print(f"Yaw calibration skipped: {side} eye has no steady gaze yet.")
+                        continue
+                    mean_raw = np.mean(recent_raw[side], axis=0)
+                    to_camera = base_camera_direction_to_head(-np.asarray(origin), *marker_angles)
+                    results[side] = calibrate_camera_yaw(mean_raw, to_camera, CAMERA_PITCH_DEG, sign)
+                    yaw = results[side][0]
+                    rotation = camera_to_head_rotation(yaw, CAMERA_PITCH_DEG, sign)
+                    if side == "left":
+                        gaze_estimator.left_rotation = rotation
+                    else:
+                        gaze_estimator.right_rotation = rotation
+                if results:
+                    print("Yaw calibrated to the base camera: " + ", ".join(
+                        f"{'CAMERA_YAW_DEG' if s == 'left' else 'RIGHT_CAMERA_YAW_DEG'} = {y:.1f} "
+                        f"(residual {e:.1f} deg)" for s, (y, e) in results.items()))
+
+        # 'y' toggles locking both eye centers (pye3d sphere stops being refit)
+        if key & 0xFF == ord("y"):
+            models = [m for m in (left_eye_model, right_eye_model) if m is not None]
+            lock = not all(m.eye_center_locked for m in models)
+            for m in models:
+                m.eye_center_locked = lock
+            print(f"Eye centers {'LOCKED' if lock else 'unlocked'} at frame {frame_index}")
 
         # Freeze every displayed feed and stop reading new frames until Space
         # is pressed again. Keep polling so the windows remain responsive and
