@@ -30,7 +30,7 @@ import numpy as np
 from coord_convert import CAMERA_OFFSET_IN, CAMERA_TILT_DEG, camera_rotation
 from gaze_viewer_3d import Viewer, SHIFT, W, H
 
-# Arm geometry and servo limits, copied from ET_IK_Arm.ino
+# Arm geometry and servo limits, copied from ET_IK_Arm_new.ino
 BASE_TO_SHOULDER = 0.5
 L1, L2, L3 = 4.0, 3.5, 7.0  # shoulder-elbow, elbow-wrist, wrist-tip
 CENTER, PWM_PER_DEGREE = 285, 200.0 / 90.0
@@ -38,6 +38,7 @@ BASE_LIM, SHOULDER_LIM, ELBOW_LIM, WRIST_LIM = (60, 512), (85, 485), (60, 530), 
 BASE_DIR, SHOULDER_DIR, ELBOW_DIR, WRIST_DIR = -1, 1, 1, -1
 DEFAULT_PITCH, PITCH_STEP = -90.0, 5.0
 MAX_REACH = L1 + L2 + L3
+REACH_TOLERANCE = 0.01  # inches of slack on the wrist reach check, as in the firmware
 
 TABLE_OFFSET_IN = 2.75  # drawn table surface below the arm origin
 
@@ -66,10 +67,11 @@ def angle_ok(angle, direction, lim):
 def solve_planar(r, shoulder_z, pitch_deg):
     p = math.radians(pitch_deg)
     wr, wz = r - L3 * math.cos(p), shoulder_z - L3 * math.sin(p)
-    if math.hypot(wr, wz) < abs(L1 - L2):
+    reach = math.hypot(wr, wz)
+    if reach < abs(L1 - L2) or reach > L1 + L2 + REACH_TOLERANCE:  # ET_IK_Arm_new.ino rejects out-of-reach points
         return None
     cos_e = max(-1.0, min(1.0, (wr * wr + wz * wz - L1 * L1 - L2 * L2) / (2 * L1 * L2)))
-    e = math.acos(cos_e)  # the firmware has no max-reach check: out-of-reach targets clamp to e = 0
+    e = math.acos(cos_e)
     s = math.atan2(wz, wr) - math.atan2(L2 * math.sin(e), L1 + L2 * math.cos(e))
     w = p - s - e
     return 90.0 - math.degrees(s), math.degrees(e), wrap_degrees(math.degrees(w))

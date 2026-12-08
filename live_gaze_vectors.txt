@@ -1,2 +1,2 @@
 # Live Gaze Vectors and ArUco Pose Log
-left_vector_head=[None] | right_vector_head=[None] | left_vector_cam=[None] | right_vector_cam=[None] | left_origin_cam_mm=[nan, nan, nan] | right_origin_cam_mm=[nan, nan, nan] | aruco_pos_mm=[nan, nan, nan]
+left_vector_head=[0.9567, -0.1142, -0.2679] | right_vector_head=[0.8725, -0.0806, -0.4820] | left_vector_cam=[-0.0088, -0.2623, -0.9649] | right_vector_cam=[0.0398, -0.0374, -0.9985] | left_origin_cam_mm=[38.44, 21.69, 450.81] | right_origin_cam_mm=[-30.96, 24.96, 442.27] | aruco_pos_mm=[3.74, 23.32, 446.54]

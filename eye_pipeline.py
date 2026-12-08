@@ -61,8 +61,8 @@ ENABLE_LEFT_EYE = True
 ENABLE_RIGHT_EYE = True
 
 # Direct USB camera index presets. Only used when EYE_CAMERA_MODE = "usb"
-LEFT_CAMERA_INDEX = 1
-RIGHT_CAMERA_INDEX = 2
+LEFT_CAMERA_INDEX = 2
+RIGHT_CAMERA_INDEX = 1
 
 
 # Live stream preset variables. Each webcam_stream.py must already be running before eye_pipeline is run
@@ -149,7 +149,7 @@ ARUCO_MARKER_MM = 20.0
 ARUCO_THRESHOLD = False
 ARUCO_DEBLUR = False
 LIVE_GAZE_LOG_PATH = HERE / "live_gaze_vectors.txt"
-# Opens gaze_viewer_3d.py in its own process with the pipeline. It only reads the log file above, so it adds no work to the frame loop
+# Opens combined_viewer_3d.py (gaze + arm) in its own process with the pipeline. It only reads the log file above, so it adds no work to the frame loop
 ENABLE_3D_VIEWER = True
 
 
@@ -377,7 +377,7 @@ def run_pipeline(playback=None):
 
         if ENABLE_3D_VIEWER:
             viewer_process = subprocess.Popen(
-                [sys.executable, str(HERE / "gaze_viewer_3d.py"), "--file", str(gaze_log_path)]
+                [sys.executable, str(HERE / "combined_viewer_3d.py"), "--file", str(gaze_log_path)]
             )
 
         process_frame_loop(

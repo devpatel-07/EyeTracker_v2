@@ -48,6 +48,18 @@ def arm_gaze_target_inches(head_in, direction, max_reach_in):
     return point, f"gaze meets the xy circle, {radius:.1f} in from the arm, {distance:.1f} in from the head"
 
 
+def arm_gaze_plane_point(head_in, direction):
+    """Where the forward gaze ray meets the arm-frame z=0 plane, with no limit on distance."""
+    if direction[2] >= -1e-6:
+        return None, "gaze does not point down toward the table"
+    distance = -head_in[2] / direction[2]
+    if distance < 0:
+        return None, "gaze meets the plane behind the head"
+    point = head_in + distance * direction
+    point[2] = 0.0
+    return point, f"{distance:.1f} in from the head"
+
+
 def format_arm_target_inches(point_in):
     """Format an arm-basis point for the firmware's XYZ parser."""
     x, y, z = (float(value) for value in point_in)

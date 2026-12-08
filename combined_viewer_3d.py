@@ -11,7 +11,8 @@ and mean gaze rays, the gaze target, and the arm posed by the firmware's IK at t
 
 Gaze target: viewing depth cannot be measured reliably, so the person is assumed to be looking at a spot
 in the arm-frame z=0 plane (radius CIRCLE_RADIUS_IN = the arm's full reach). The target
-is where the mean gaze ray meets that plane; if it lands outside the circle there is no target.
+is where the mean gaze ray meets that plane. If the arm cannot reach that point, the target is moved along the line
+from the arm base to the nearest radius the arm can reach.
 
 Usage:
   python combined_viewer_3d.py                 # watch live_gaze_vectors.txt
@@ -32,10 +33,10 @@ import cv2
 import numpy as np
 
 import arm_viewer_3d as arm
-from arm_viewer_3d import (ArmViewer, C_DIM, C_FORE, C_GHOST, C_TEXT, C_TOOL, C_UPPER,
+from arm_viewer_3d import (ArmViewer, BASE_DIR, BASE_LIM, angle_ok, C_DIM, C_FORE, C_GHOST, C_TEXT, C_TOOL, C_UPPER,
                            forward_kinematics, ring_mesh, solve_arm)
 from coord_convert import (
-    CAMERA_OFFSET_IN, CAMERA_TILT_DEG, MM_PER_IN, arm_gaze_target_inches,
+    CAMERA_OFFSET_IN, CAMERA_TILT_DEG, MM_PER_IN, arm_gaze_plane_point,
     camera_direction_to_arm as dir_to_arm, camera_point_to_arm_inches as point_to_arm,
     camera_rotation, format_arm_target_inches, log_live_gaze_vectors,
 )
@@ -51,10 +52,43 @@ C_LEFT, C_RIGHT, C_MEAN, C_TARGET = (80, 160, 255), (120, 255, 140), (255, 255, 
 ROT = camera_rotation(CAMERA_TILT_DEG)
 
 
-# Where the person is looking: the point where the gaze ray meets the xy plane, if inside the circle - function
+# Radii along z = 0 where the arm can put its tip, found once with the firmware's IK. Each radius must have
+# reachable neighbors on both sides (a margin of one step) so float rounding on the board cannot flip it - function
+
+REACH_STEP_IN = 0.05
+_reach_radii = None
+
+
+def reachable_radii():
+    global _reach_radii
+    if _reach_radii is None:
+        steps = int(CIRCLE_RADIUS_IN / REACH_STEP_IN) + 1
+        ok = [solve_arm(i * REACH_STEP_IN, 0.0, 0.0) is not None for i in range(steps)]
+        _reach_radii = np.array([i * REACH_STEP_IN for i in range(1, steps - 1) if ok[i - 1] and ok[i] and ok[i + 1]])
+    return _reach_radii
+
+
+# Where the person is looking: the point where the mean gaze ray meets the z = 0 plane. If the arm cannot reach it,
+# the point is moved along the line from the arm base to the nearest radius the arm can reach, which shrinks or grows
+# the circle through the point until the arm reaches it - function
 
 def gaze_target(head, mean):
-    return arm_gaze_target_inches(head, mean, CIRCLE_RADIUS_IN)
+    hit, note = arm_gaze_plane_point(head, mean)
+    if hit is None:
+        return None, None, note
+    radii = reachable_radii()
+    if not len(radii):
+        return None, hit, "the arm cannot reach any point on the table plane"
+    azimuth = math.atan2(hit[1], hit[0])
+    if not angle_ok(math.degrees(azimuth), BASE_DIR, BASE_LIM):
+        return None, hit, "gaze direction is outside the base rotation range"
+    radius = math.hypot(hit[0], hit[1])
+    nearest = float(radii[np.argmin(np.abs(radii - radius))])
+    if abs(nearest - radius) <= REACH_STEP_IN / 2:
+        return hit, hit, f"gaze meets the table {radius:.1f} in from the arm, {note}"
+    point = np.array([nearest * math.cos(azimuth), nearest * math.sin(azimuth), 0.0])
+    return point, hit, (f"gaze meets the table {radius:.1f} in from the arm, {note}; "
+                        f"arm reaches {radii[0]:.1f}-{radii[-1]:.1f} in, so target moved to {nearest:.1f} in")
 
 
 # Reads the log and returns everything in the arm frame - function
@@ -70,8 +104,8 @@ def scene_from_log(data):
     units = [v for v in scene["dirs"].values() if v is not None]
     total = sum(units, np.zeros(3)) if units else None
     scene["mean"] = total / np.linalg.norm(total) if total is not None and np.linalg.norm(total) > 1e-9 else None
-    scene["target"], scene["mode"] = (None, "waiting for gaze vectors") if scene["mean"] is None else \
-        gaze_target(scene["head"], scene["mean"])
+    scene["target"], scene["plane_hit"], scene["mode"] = (None, None, "waiting for gaze vectors") \
+        if scene["mean"] is None else gaze_target(scene["head"], scene["mean"])
     scene["pose"] = solve_arm(*scene["target"]) if scene["target"] is not None else None
     return scene
 
@@ -137,6 +171,11 @@ class CombinedViewer(ArmViewer):
                 end = head + scene["mean"] * ray_len
                 self.line(img, head, end, C_MEAN, 2)
                 self.tag(img, head + scene["mean"] * 7.0, "mean gaze", C_MEAN, 10, 18, 0.45)
+            hit = scene["plane_hit"]
+            if hit is not None and scene["target"] is not None and np.linalg.norm(hit - scene["target"]) > 0.05:
+                self.line(img, hit, scene["target"], C_DIM, 1)
+                self.cross(img, hit, C_DIM, 0.8)
+                self.tag(img, hit, "gaze hit (unreachable)", C_DIM, 10, 16, 0.42)
             if scene["target"] is not None:
                 t = scene["target"]
                 self.cross(img, t, C_TARGET, 1.2)
