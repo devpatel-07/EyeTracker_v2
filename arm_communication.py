@@ -1,5 +1,6 @@
 import atexit
 import serial
+import socket
 import time
 from coord_convert import convert_coords
 
@@ -34,11 +35,39 @@ def close_connection():
 
 atexit.register(close_connection)
 
+# Where controller/arm_controller.py listens when it is running
+CONTROLLER_ADDRESS = ("127.0.0.1", 5600)
+
+# Passes a move to the controller script, which owns the serial port while it runs.
+# Returns its reply, or None if the controller script is not running - function
+def send_to_controller(message):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(0.5)
+        sock.connect(CONTROLLER_ADDRESS)
+        try:
+            sock.send(message.encode())
+            return sock.recv(64).decode()
+        except ConnectionError:
+            return None
+        except socket.timeout:
+            return "no_reply"
+
+# Moves the arm to a gaze point and returns a description of what happened - function
 def goToPoint(gx, gy, gz,d,h,o):
-    ser = open_connection()
     x, y, z = convert_coords(gx,gy,gz,d,h,o)
     message = f"{x}, {y}, {z}\n"
+
+    reply = send_to_controller(message)
+    if reply == "sent":
+        return "Sent point to the arm"
+    if reply == "controller_on":
+        return "Not moved: the controller has the arm. Press X on it to switch to eye tracking"
+    if reply is not None:
+        return "Not moved: the controller script did not answer (it may still be starting)"
+
+    ser = open_connection()
     ser.write(message.encode())
 
     # Waits until the whole message has been sent
     ser.flush()
+    return "Sent point to the arm"

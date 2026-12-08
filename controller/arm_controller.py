@@ -13,6 +13,7 @@ IMPORTANT:
 """
 
 import argparse
+import socket
 import sys
 import time
 
@@ -24,6 +25,8 @@ from serial.tools import list_ports
 # ---------- Configuration ----------
 BAUD_RATE = 115200
 UPDATE_HZ = 10.0
+# Eye tracking sends its moves here (must match arm_communication.py).
+EYE_ADDRESS = ("127.0.0.1", 5600)
 DEADZONE = 0.16
 
 # Maximum joint speed in degrees/second at full stick deflection.
@@ -46,7 +49,6 @@ TWIST_LIMITS = (-86.8, 86.8)
 
 # Button mapping confirmed by the user's Pygame test (Xbox One S Controller).
 BUTTON_A = 0
-BUTTON_B = 1
 BUTTON_X = 2
 BUTTON_Y = 3
 BUTTON_LB = 9
@@ -113,6 +115,9 @@ def main():
     args = parser.parse_args()
 
     port = choose_serial_port(args.port)
+    eye_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    eye_socket.bind(EYE_ADDRESS)
+    eye_socket.setblocking(False)
     print(f"Connecting to ESP32 on {port} at {BAUD_RATE} baud...")
     print("Opening the serial port may reset the ESP32.")
     print("Waiting 17 seconds for the ESP32 firmware/Wi-Fi startup...")
@@ -136,7 +141,7 @@ def main():
     print("  LT / RT         -> claw close / open")
     print("  LB / RB         -> wrist twist left / right")
     print("  A               -> return to center (then 4-second re-arm delay)")
-    print("  B               -> STOP and disarm")
+    print("  X               -> switch between controller and eye tracking")
     print("  Ctrl+C           -> stop and exit")
     print("\nStarting with all four joint targets at center (0 degrees).")
     print("Keep the arm's workspace clear. First test with reduced servo power/speed.")
@@ -144,6 +149,7 @@ def main():
     joint_angles = [0.0, 0.0, 0.0, 0.0]
     twist_angle = 0.0
     previous_buttons = [0] * pad.get_numbuttons()
+    enabled = True  # toggled with X
     armed = True
     rearm_at = 0.0
     last_update = time.monotonic()
@@ -173,14 +179,38 @@ def main():
                         and buttons[index]
                         and not previous_buttons[index])
 
-            # B stops queued motion and disarms joystick control.
-            if just_pressed(BUTTON_B):
-                send_line(ser, "s")
+            # X hands the arm to eye tracking (off) or back to the controller (on).
+            if just_pressed(BUTTON_X):
+                enabled = not enabled
+                if enabled:
+                    # Take the current trigger position as the baseline so
+                    # turning on does not move the claw by itself.
+                    lt = trigger_amount(axes[AXIS_LEFT_TRIGGER])
+                    rt = trigger_amount(axes[AXIS_RIGHT_TRIGGER])
+                    last_claw_percent = max(0.0, min(100.0, (lt - rt) * 100.0))
+                    print("Controller ON." if armed
+                          else "Controller ON, but disabled. Press A to center and enable.")
+                else:
+                    send_line(ser, "s")
+                    print("Controller OFF: eye tracking has the arm. Press X to take it back.")
+
+            # Eye tracking moves are passed to the arm only while the controller is off.
+            while True:
+                try:
+                    data, sender = eye_socket.recvfrom(128)
+                except (BlockingIOError, ConnectionError):
+                    break
+                if enabled:
+                    eye_socket.sendto(b"controller_on", sender)
+                    continue
+                send_line(ser, data.decode("ascii").strip())
+                eye_socket.sendto(b"sent", sender)
+                # The arm is no longer where the sticks left it, so require A.
                 armed = False
-                print("STOP sent. Press A to return to center and re-arm.")
+                rearm_at = 0.0
 
             # A returns to center. Wait for the move to finish before re-arming.
-            if just_pressed(BUTTON_A):
+            if enabled and just_pressed(BUTTON_A):
                 send_line(ser, "c")
                 joint_angles = [0.0, 0.0, 0.0, 0.0]
                 twist_angle = 0.0
@@ -193,7 +223,7 @@ def main():
                 rearm_at = 0.0
                 print("Controller re-armed.")
 
-            if armed:
+            if enabled and armed:
                 # Apply the confirmed axis mapping. Y axes are inverted so
                 # pushing a stick forward/up produces a positive command.
                 stick_values = [
@@ -257,6 +287,7 @@ def main():
             ser.close()
         except Exception:
             pass
+        eye_socket.close()
         pygame.quit()
         print("Controller program exited.")
 

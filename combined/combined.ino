@@ -1,4 +1,6 @@
-// ESP32 robot arm with a live 3D web view.
+// combined.ino: calibrated arm IK plus ESP32 live 3D web control.
+// webpage.h and arm_types.h must stay in this folder.
+// Servo limits, directions, geometry, and normal speed are retained from combined.ino.
 //
 // Open http://robotarm.local (or the IP printed on Serial) in a browser on the same network.
 // The page draws the reachable workspace, animates the arm from the live servo PWMs,
@@ -22,6 +24,8 @@
 //   r <deg>    wrist twist angle              s   stop
 //   g <0-100>  claw: 0 = open, 100 = closed
 //   j <n> <deg> move one joint only: n = 0 base, 1 shoulder, 2 elbow 1, 3 elbow 2
+//   a <b> <s> <e1> <e2> coordinated joint angles (e.g. Xbox controller)
+// End serial commands with a newline; commas also separate numeric arguments.
 //
 // Which way "positive" should turn (check each with the j command; if a joint goes
 // the other way, flip its *_DIRECTION below):
@@ -74,7 +78,7 @@ const bool RETURN_TO_CENTER_BETWEEN_MOVES = true;
 const uint32_t CENTER_PAUSE_MS = 1000;
 
 // Point to move to at power-up (set STARTUP_MOVE false to just sit at center).
-const bool STARTUP_MOVE = true;
+const bool STARTUP_MOVE = false;
 const float STARTUP_X = 0.0f, STARTUP_Y = 0.0f, STARTUP_Z = 11.0f;
 // =========================================================
 
@@ -82,14 +86,15 @@ Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver();
 WebServer server(80);
 WebSocketsServer ws(81);
 
-#define BASEMIN 85
-#define BASEMAX 485
-#define SHOULDERMIN 107
-#define SHOULDERMAX 452
-#define ELBOWMIN 80
-#define ELBOWMAX 485
+// Calibrated limits retained from the original combined.ino.
+#define BASEMIN 60
+#define BASEMAX 512
+#define SHOULDERMIN 85
+#define SHOULDERMAX 485
+#define ELBOWMIN 60
+#define ELBOWMAX 530
 #define WRISTMIN 90
-#define WRISTMAX 485
+#define WRISTMAX 490
 #define CENTER 285
 
 // Wrist twist (channel 4) and claw (channel 5). Find these by testing your servos;
@@ -114,9 +119,9 @@ const float SHOULDER_TO_ELBOW = 4.0f;
 const float ELBOW_TO_WRIST = 3.5f;
 const float WRIST_TO_TIP = 7.0f;
 
-const int BASE_DIRECTION = 1;
+const int BASE_DIRECTION = -1;
 const int SHOULDER_DIRECTION = 1;
-const int ELBOW_DIRECTION = -1;
+const int ELBOW_DIRECTION = 1;
 const int WRIST_DIRECTION = -1;
 
 // Movement speed: the furthest-moving servo changes PWM_STEP every STEP_DELAY_MS.
@@ -150,6 +155,7 @@ void broadcastLog(const char* msg) {
 }
 
 bool angleToPWM(float angle, int direction, int minPWM, int maxPWM, uint16_t &outputPWM) {
+  if (!isfinite(angle)) return false;
   float pwmValue = CENTER + direction * angle * PWM_PER_DEGREE;
   bool inRange = true;
   if (pwmValue < minPWM) { pwmValue = minPWM; inRange = false; }
@@ -207,6 +213,10 @@ bool solvePlanarIK(float r, float shoulderZ, float pitch, int elbowSign,
 
 IKResult solveIK(float x, float y, float z, float preferredPitch) {
   IKResult res = {};
+  if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(preferredPitch)) {
+    res.why = "coordinates and pitch must be finite";
+    return res;
+  }
   float r = sqrtf(x * x + y * y);
   res.base = atan2f(y, x) * 180.0f / PI;
 
@@ -265,13 +275,21 @@ void writeServos() {
   for (int i = 0; i < 4; i++) pwm.setPWM(SERVO_CHANNELS[i], 0, currentPWM[i]);
 }
 
-void clearQueue() { qLen = 0; qIdx = 0; stepStarted = false; }
+bool auxMoving() { return auxPWM[0] != auxTarget[0] || auxPWM[1] != auxTarget[1]; }
+
+void clearQueue() {
+  qLen = 0;
+  qIdx = 0;
+  stepStarted = false;
+  busy = auxMoving();
+}
 
 void addWait(uint32_t ms) {
   if (qLen >= 4) return;
   queueSteps[qLen].type = STEP_WAIT;
   queueSteps[qLen].waitMs = ms;
   qLen++;
+  busy = true;
 }
 
 void addMove(uint16_t b, uint16_t s, uint16_t e, uint16_t w) {
@@ -280,6 +298,7 @@ void addMove(uint16_t b, uint16_t s, uint16_t e, uint16_t w) {
   uint16_t t[4] = {b, s, e, w};
   memcpy(queueSteps[qLen].target, t, sizeof(t));
   qLen++;
+  busy = true;
 }
 
 void broadcastState(bool force) {
@@ -298,8 +317,6 @@ void broadcastState(bool force) {
   ws.broadcastTXT(buf);
 }
 
-bool auxMoving() { return auxPWM[0] != auxTarget[0] || auxPWM[1] != auxTarget[1]; }
-
 void serviceAux() {
   if (!auxMoving()) return;
   uint32_t now = millis();
@@ -311,21 +328,26 @@ void serviceAux() {
     auxPWM[i] += constrain(diff, -PWM_STEP, PWM_STEP);
     pwm.setPWM(AUX_CHANNELS[i], 0, auxPWM[i]);
   }
+  busy = qIdx < qLen || auxMoving();
   broadcastState(!auxMoving());
 }
 
 void setTwist(float angle) {
+  if (!isfinite(angle)) { broadcastLog("Twist angle must be finite"); return; }
   uint16_t p;
   bool ok = angleToPWM(angle, TWIST_DIRECTION, TWISTMIN, TWISTMAX, p);
   auxTarget[0] = p;
+  busy = qIdx < qLen || auxMoving();
   char msg[80];
   snprintf(msg, sizeof(msg), "Wrist twist %.0f deg%s", angle, ok ? "" : " (clamped to the servo limit)");
   broadcastLog(msg);
 }
 
 void setClaw(float percent) {
+  if (!isfinite(percent)) { broadcastLog("Claw percentage must be finite"); return; }
   percent = constrain(percent, 0.0f, 100.0f);
   auxTarget[1] = roundf(CLAW_OPEN_PWM + (CLAW_CLOSED_PWM - CLAW_OPEN_PWM) * percent / 100.0f);
+  busy = qIdx < qLen || auxMoving();
   char msg[60];
   snprintf(msg, sizeof(msg), "Claw %.0f%% closed", percent);
   broadcastLog(msg);
@@ -350,7 +372,7 @@ void serviceMotion() {
         moveStart[i] = currentPWM[i];
         maxChange = max(maxChange, abs((int)m.target[i] - moveStart[i]));
       }
-      moveSteps = max(1, maxChange / PWM_STEP);
+      moveSteps = max(1, (maxChange + PWM_STEP - 1) / PWM_STEP);
       moveStepNo = 0;
       lastTick = now - STEP_DELAY_MS;
     }
@@ -374,6 +396,8 @@ void serviceMotion() {
 }
 
 // ---------- commands ----------
+bool moveToPoint(float x, float y, float z, float preferredPitch = DEFAULT_PITCH);
+
 void sendIKResult(const IKResult &r, float x, float y, float z) {
   char buf[260];
   if (r.ok) {
@@ -387,8 +411,8 @@ void sendIKResult(const IKResult &r, float x, float y, float z) {
   ws.broadcastTXT(buf);
 }
 
-bool requestMove(float x, float y, float z) {
-  IKResult r = solveIK(x, y, z, DEFAULT_PITCH);
+bool moveToPoint(float x, float y, float z, float preferredPitch) {
+  IKResult r = solveIK(x, y, z, preferredPitch);
   sendIKResult(r, x, y, z);
   char msg[160];
   if (!r.ok) {
@@ -414,7 +438,12 @@ bool requestMove(float x, float y, float z) {
   return true;
 }
 
+bool requestMove(float x, float y, float z) {
+  return moveToPoint(x, y, z);
+}
+
 void jogJoint(int joint, float angle) {
+  if (!isfinite(angle)) { broadcastLog("Joint angle must be finite"); return; }
   static const char* names[4] = {"base", "shoulder", "elbow 1", "elbow 2"};
   static const int dirs[4] = {BASE_DIRECTION, SHOULDER_DIRECTION, ELBOW_DIRECTION, WRIST_DIRECTION};
   static const int mins[4] = {BASEMIN, SHOULDERMIN, ELBOWMIN, WRISTMIN};
@@ -437,6 +466,41 @@ void jogJoint(int joint, float angle) {
   broadcastState(true);
 }
 
+void jogAll(float a0, float a1, float a2, float a3) {
+  static const int dirs[4] = {
+    BASE_DIRECTION,
+    SHOULDER_DIRECTION,
+    ELBOW_DIRECTION,
+    WRIST_DIRECTION
+  };
+
+  static const int mins[4] = {
+    BASEMIN, SHOULDERMIN, ELBOWMIN, WRISTMIN
+  };
+
+  static const int maxs[4] = {
+    BASEMAX, SHOULDERMAX, ELBOWMAX, WRISTMAX
+  };
+
+  float angles[4] = {a0, a1, a2, a3};
+  uint16_t p[4];
+  for (int i = 0; i < 4; i++) {
+    if (!isfinite(angles[i])) { broadcastLog("Joint angles must be finite"); return; }
+  }
+
+  for (int i = 0; i < 4; i++) {
+    angleToPWM(angles[i], dirs[i], mins[i], maxs[i], p[i]);
+  }
+
+  hasTarget = false;
+  clearQueue();
+
+  addMove(p[0], p[1], p[2], p[3]);
+
+  broadcastLog("Xbox controller: coordinated joint move");
+  broadcastState(true);
+}
+
 const char* skipSep(const char* s) {
   while (*s == ' ' || *s == ',' || *s == '\t') s++;
   return s;
@@ -448,7 +512,7 @@ bool parse3(const char* s, float &x, float &y, float &z) {
     s = skipSep(s);
     char* end;
     v[i] = strtof(s, &end);
-    if (end == s) return false;
+    if (end == s || !isfinite(v[i])) return false;
     s = end;
   }
   x = v[0]; y = v[1]; z = v[2];
@@ -473,12 +537,31 @@ void handleCommand(const char* cmd) {
     else broadcastLog("Send: r <angle>");
     return;
   }
+  if (cmd[0] == 'a' || cmd[0] == 'A') {
+    float angles[4];
+    const char* p = skipSep(cmd + 1);
+
+    for (int i = 0; i < 4; i++) {
+        char* end;
+        angles[i] = strtof(p, &end);
+
+        if (end == p) {
+        broadcastLog("Send: a <base> <shoulder> <elbow1> <elbow2>");
+        return;
+        }
+
+        p = skipSep(end);
+    }
+
+    jogAll(angles[0], angles[1], angles[2], angles[3]);
+    return;
+  }
   if (cmd[0] == 'j' || cmd[0] == 'J') {
     float n, a;
     const char* p = skipSep(cmd + 1);
     char* end;
     n = strtof(p, &end);
-    if (end == p) { broadcastLog("Send: j <joint 0-3> <angle>"); return; }
+    if (end == p || !isfinite(n) || n < 0 || n > 3 || n != floorf(n)) { broadcastLog("Send: j <joint 0-3> <angle>"); return; }
     p = skipSep(end);
     a = strtof(p, &end);
     if (end == p) { broadcastLog("Send: j <joint 0-3> <angle>"); return; }
@@ -496,6 +579,7 @@ void handleCommand(const char* cmd) {
     clearQueue();
     auxTarget[0] = auxPWM[0];
     auxTarget[1] = auxPWM[1];
+    busy = false;
     broadcastLog("Stopped");
     broadcastState(true);
     return;

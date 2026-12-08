@@ -372,8 +372,7 @@ def process_frame_loop(
 
         # Move Robotic Arm if user presses 'g'
         if key & 0xFF == ord("g") and (gaze.point_mm is not None):
-            goToPoint(*gaze.point_mm,d,h,o) 
-            print("Went to point")
+            print(goToPoint(*gaze.point_mm,d,h,o))
             
         profiler.end()
 

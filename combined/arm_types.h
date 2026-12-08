@@ -1,4 +1,4 @@
-// Types used by arm_live.ino. They're in their own header because the Arduino IDE
+// Types used by combined.ino. They're in their own header because the Arduino IDE
 // inserts function prototypes near the top of the .ino, before any types defined there.
 #pragma once
 #include <Arduino.h>
