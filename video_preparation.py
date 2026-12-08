@@ -3,8 +3,6 @@
 import base64
 import math
 from pathlib import Path
-from tkinter import Tk, filedialog
-import tkinter as tk
 
 import cv2
 
@@ -19,6 +17,8 @@ def select_eye_media(media_path, side):
         if not path.is_file():
             raise FileNotFoundError(f"{side} eye input file not found: {path}")
         return path
+
+    from tkinter import Tk, filedialog
 
     root = Tk()
     root.withdraw()
@@ -75,6 +75,8 @@ def setup_rotation_gui(
     left_calibration_rotation,
     right_calibration_rotation,
 ):
+    import tkinter as tk
+
     # Uses stored presets passed from eye_pipeline.py as initial frame rotations in window
     rotations = {
         "left_frame": left_frame_rotation,
@@ -189,6 +191,8 @@ def setup_rotation_gui(
 
 
 def _preview_photo(frame, maximum_width=320, maximum_height=200):
+    from tkinter import PhotoImage
+
     height, width = frame.shape[:2]
     scale = min(maximum_width / width, maximum_height / height, 1.0)
     if scale < 1.0:
@@ -201,7 +205,7 @@ def _preview_photo(frame, maximum_width=320, maximum_height=200):
     if not success:
         raise RuntimeError("could not create setup preview")
     data = base64.b64encode(encoded.tobytes()).decode("ascii")
-    return tk.PhotoImage(data=data, format="png")
+    return PhotoImage(data=data, format="png")
 
 
 

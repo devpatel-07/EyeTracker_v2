@@ -1,8 +1,10 @@
 # Import dependencies
 
+import argparse
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
@@ -10,7 +12,8 @@ import numpy as np
 
 # Import Scripts
 
-from calibration import CameraCalibration
+from calibration import CameraCalibration, VALID_ROTATIONS
+from combined_viewer_3d import arm_command_target
 from data_logger import DataLogger
 from eye_model_estimation import EyeModelEstimator, gaze_direction_from_eye_model
 from feature_output import (
@@ -29,8 +32,8 @@ from video_preparation import (
     select_eye_media,
     setup_rotation_gui,
 )
-from arm_communication import goToPoint
-from video_sources import DirectWebcamSource, DummyEyeSource, EyeStream, open_video_sources
+from arm_communication import ARM_TARGET_PATH, send_arm_target_file, write_arm_target_file
+from video_sources import DirectWebcamSource, DummyEyeSource, EyeStream, VideoFileSource, open_video_sources
 from debug_tools.profiler import Profiler
 from coord_convert import log_live_gaze_vectors
 import tracker
@@ -77,24 +80,15 @@ LEFT_VIDEO_PATH = r"/Users/saidirisina/Downloads/2026-11-02 19-18-49_eye.mp4"
 RIGHT_VIDEO_PATH = None
 
 
-# Left eye ROI region, ROI rotation, and calibration rotation preset variables
-# An ROI is (x, y, width, height) on the rotated frame. Set it to None to use the whole frame
-#LEFT_ROI = (440, 200, 1080, 698) # Live video
-LEFT_ROI = (520, 50, 1080, 698)
-LEFT_FRAME_ROTATION = "clockwise"
+# Upright landscape input by default. ROIs are (x, y, width, height)
+# in processed pixels, or None to search the whole frame.
+LEFT_ROI = None
+LEFT_FRAME_ROTATION = "none"
 LEFT_CALIBRATION_ROTATION = "none"
 
-
-# Right eye ROI region, ROI rotation, and calibration rotation preset variables
-#RIGHT_ROI = (640, 200, 1080, 698) # Live video
-RIGHT_ROI = (380, 50, 1080, 698)
-RIGHT_FRAME_ROTATION = "counterclockwise"
+RIGHT_ROI = None
+RIGHT_FRAME_ROTATION = "none"
 RIGHT_CALIBRATION_ROTATION = "none"
-
-# Coordinate Conversion Variables
-d = 22 # distance from arm
-h = 33.5 # height of table the arm is on
-o = 2.75 # offset from table to shoulder servo base
 
 # Camera calibration file preset variables
 LEFT_CALIBRATION_PATH = HERE / "camera_calibration.npz"
@@ -106,7 +100,6 @@ MODEL_PATH = HERE / "models" / "finetuned_2026-08-25" / "pupil_unet_best.pt"
 DEVICE = "auto"
 MASK_THRESHOLD = 0.5
 MIN_CONFIDENCE = 0.60
-EYE_RADIUS_MM = 12.0
 
 
 # Person preset variables. Eye height is a percentage of standing height unless set directly
@@ -213,33 +206,38 @@ def open_eye_sources():
 
 # Organizes run order for one time actions before Frame Loop - function
 
-def run_pipeline():
+def run_pipeline(playback=None):
     left_source = None
     right_source = None
     data_logger = None
     viewer_process = None
+    playback_dir = None
     try:
-        left_source, right_source = open_eye_sources()
+        if playback is None:
+            write_arm_target_file(ARM_TARGET_PATH, None)
+            left_source, right_source = open_eye_sources()
+        else:
+            left_source, right_source = open_video_sources(*playback.playback, True, True, FLIP_FRAMES)
         if left_source is None:
             return
 
         left_preview = left_source.preview_frame()
         right_preview = right_source.preview_frame()
-        (
-            left_frame_rotation,
-            right_frame_rotation,
-            left_calibration_rotation,
-            right_calibration_rotation,
-        ) = setup_rotation_gui(
-            left_preview,
-            right_preview,
-            LEFT_ROI,
-            RIGHT_ROI,
-            LEFT_FRAME_ROTATION,
-            RIGHT_FRAME_ROTATION,
-            LEFT_CALIBRATION_ROTATION,
-            RIGHT_CALIBRATION_ROTATION,
-        )
+        if playback is None:
+            (
+                left_frame_rotation,
+                right_frame_rotation,
+                left_calibration_rotation,
+                right_calibration_rotation,
+            ) = setup_rotation_gui(
+                left_preview, right_preview, LEFT_ROI, RIGHT_ROI,
+                LEFT_FRAME_ROTATION, RIGHT_FRAME_ROTATION,
+                LEFT_CALIBRATION_ROTATION, RIGHT_CALIBRATION_ROTATION,
+            )
+        else:
+            left_frame_rotation = playback.left_rotation
+            right_frame_rotation = playback.right_rotation
+            left_calibration_rotation = right_calibration_rotation = "none"
 
         left_source_size = frame_dimensions(left_preview)
         right_source_size = frame_dimensions(right_preview)
@@ -254,7 +252,7 @@ def run_pipeline():
 
         left_calibration = None
         right_calibration = None
-        if ENABLE_LEFT_EYE:
+        if ENABLE_LEFT_EYE or playback is not None:
             left_calibration = CameraCalibration.load(
                 LEFT_CALIBRATION_PATH,
                 left_calibration_rotation,
@@ -265,7 +263,7 @@ def run_pipeline():
                 left_size,
                 "left",
             )
-        if ENABLE_RIGHT_EYE:
+        if ENABLE_RIGHT_EYE or playback is not None:
             right_calibration = CameraCalibration.load(
                 RIGHT_CALIBRATION_PATH,
                 right_calibration_rotation,
@@ -286,18 +284,16 @@ def run_pipeline():
             EyeModelEstimator(
                 left_calibration,
                 min_confidence=MIN_CONFIDENCE,
-                eye_radius_mm=EYE_RADIUS_MM,
             )
-            if ENABLE_LEFT_EYE
+            if left_calibration is not None
             else None
         )
         right_eye_model = (
             EyeModelEstimator(
                 right_calibration,
                 min_confidence=MIN_CONFIDENCE,
-                eye_radius_mm=EYE_RADIUS_MM,
             )
-            if ENABLE_RIGHT_EYE
+            if right_calibration is not None
             else None
         )
         gaze_estimator = GazeEstimator(
@@ -311,7 +307,7 @@ def run_pipeline():
             max_distance_mm=MAX_GAZE_DISTANCE_MM,
         )
 
-        if SAVE_DATA:
+        if SAVE_DATA and playback is None:
             data_logger = DataLogger(DATA_OUTPUT_PATH)
 
         # Base camera tracker initialization
@@ -320,7 +316,7 @@ def run_pipeline():
         base_distortion = None
         aruco_detector = None
         stepped_focus = None
-        if ENABLE_BASE_CAM_TRACKER:
+        if ENABLE_BASE_CAM_TRACKER and playback is None:
             try:
                 if BASE_CAMERA_MODE != "usb":
                     raise ValueError(
@@ -351,7 +347,7 @@ def run_pipeline():
                 base_cap = None
 
         print("\nBase camera / ArUco settings")
-        print(f"  enabled: {ENABLE_BASE_CAM_TRACKER}")
+        print(f"  enabled: {ENABLE_BASE_CAM_TRACKER and playback is None}")
         print(f"  mode: {BASE_CAMERA_MODE}")
         print(f"  USB camera: {BASE_CAM_INDEX} ({BASE_CAM_WIDTH}x{BASE_CAM_HEIGHT})")
         print(f"  marker: ID {ARUCO_MARKER_ID}, {ARUCO_MARKER_MM:g} mm")
@@ -371,12 +367,16 @@ def run_pipeline():
         )
 
         # Reset / initialize live log file
-        with open(LIVE_GAZE_LOG_PATH, "w", encoding="utf-8") as f:
+        gaze_log_path = LIVE_GAZE_LOG_PATH
+        if playback is not None:
+            playback_dir = TemporaryDirectory(prefix="eye-tracker-playback-")
+            gaze_log_path = Path(playback_dir.name) / "gaze.txt"
+        with open(gaze_log_path, "w", encoding="utf-8") as f:
             f.write("# Live Gaze Vectors and ArUco Pose Log\n")
 
         if ENABLE_3D_VIEWER:
             viewer_process = subprocess.Popen(
-                [sys.executable, str(HERE / "gaze_viewer_3d.py"), "--file", str(LIVE_GAZE_LOG_PATH)]
+                [sys.executable, str(HERE / "gaze_viewer_3d.py"), "--file", str(gaze_log_path)]
             )
 
         process_frame_loop(
@@ -396,10 +396,14 @@ def run_pipeline():
             base_distortion=base_distortion,
             aruco_detector=aruco_detector,
             stepped_focus=stepped_focus,
+            playback=playback,
+            gaze_log_path=gaze_log_path,
         )
     finally:
         if viewer_process is not None and viewer_process.poll() is None:
             viewer_process.terminate()
+        if playback_dir is not None:
+            playback_dir.cleanup()
         if 'base_cap' in locals() and base_cap is not None:
             base_cap.release()
         if data_logger is not None:
@@ -431,13 +435,47 @@ def process_frame_loop(
     base_distortion=None,
     aruco_detector=None,
     stepped_focus=None,
+    playback=None,
+    gaze_log_path=LIVE_GAZE_LOG_PATH,
+    arm_target_path=ARM_TARGET_PATH,
 ):
     frame_index = 0
     aruco_deblurrer = None
+    left_enabled = left_eye_model is not None
+    right_enabled = right_eye_model is not None
+    previous_left_roi = previous_right_roi = None
+    if left_enabled:
+        cv2.namedWindow("Left Eye", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    if right_enabled:
+        cv2.namedWindow("Right Eye", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    if playback is not None:
+        for index, (name, rotation) in enumerate((
+            ("Left Eye", left_frame_rotation), ("Right Eye", right_frame_rotation),
+        )):
+            portrait = rotation in ("clockwise", "counterclockwise")
+            cv2.resizeWindow(name, 350 if portrait else 540, 622 if portrait else 304)
+            cv2.moveWindow(name, 30 + index * 420, 55)
+        print("Playing recorded eyes in a loop. Press Space to pause or Q to quit.", flush=True)
     while True:
         left_frame, left_timestamp_s = left_source.read()
         right_frame, right_timestamp_s = right_source.read()
         if left_frame is None or right_frame is None:
+            if playback is None:
+                write_arm_target_file(arm_target_path, None)
+            file_ended = (
+                (left_frame is None and isinstance(left_source, VideoFileSource))
+                or (right_frame is None and isinstance(right_source, VideoFileSource))
+            )
+            if file_ended:
+                if playback is None or frame_index == 0:
+                    break
+                left_source.rewind()
+                right_source.rewind()
+                left_eye_model.reset()
+                right_eye_model.reset()
+                frame_index = 0
+                print("Replaying both eye recordings from frame 0.", flush=True)
+                continue
             # Dropped/late frame: keep running, only 'q' stops the pipeline
             print(
                 f"Missing frame at index {frame_index}: "
@@ -452,9 +490,9 @@ def process_frame_loop(
         # Start frame loop profiler
         profiler.start()
 
-        if ENABLE_LEFT_EYE:
+        if left_enabled:
             left_frame = rotate_frame(left_frame, left_frame_rotation)
-        if ENABLE_RIGHT_EYE:
+        if right_enabled:
             right_frame = rotate_frame(right_frame, right_frame_rotation)
 
         # Time of the newer frame in the left and right frame pair
@@ -462,23 +500,27 @@ def process_frame_loop(
 
         profiler.clear()
 
-        left_pupil = (
-            pupil_detector.detect(left_frame, resolve_roi(LEFT_ROI, left_frame)) if ENABLE_LEFT_EYE else None
-        )
-        right_pupil = (
-            pupil_detector.detect(right_frame, resolve_roi(RIGHT_ROI, right_frame)) if ENABLE_RIGHT_EYE else None
-        )
+        left_roi = resolve_roi(playback.left_roi if playback is not None else LEFT_ROI, left_frame)
+        right_roi = resolve_roi(playback.right_roi if playback is not None else RIGHT_ROI, right_frame)
+        if left_enabled and previous_left_roi is not None and left_roi != previous_left_roi:
+            left_eye_model.reset()
+        if right_enabled and previous_right_roi is not None and right_roi != previous_right_roi:
+            right_eye_model.reset()
+        previous_left_roi, previous_right_roi = left_roi, right_roi
+
+        left_pupil = pupil_detector.detect(left_frame, left_roi) if left_enabled else None
+        right_pupil = pupil_detector.detect(right_frame, right_roi) if right_enabled else None
 
         profiler.checkpoint("Pupil Detection")
 
         left_corrected_ellipse = (
             left_calibration.undistort_ellipse(left_pupil.ellipse)
-            if ENABLE_LEFT_EYE
+            if left_enabled
             else None
         )
         right_corrected_ellipse = (
             right_calibration.undistort_ellipse(right_pupil.ellipse)
-            if ENABLE_RIGHT_EYE
+            if right_enabled
             else None
         )
 
@@ -491,7 +533,7 @@ def process_frame_loop(
                 left_timestamp_s,
                 left_frame,
             )
-            if ENABLE_LEFT_EYE
+            if left_enabled
             else None
         )
         right_estimate = (
@@ -501,7 +543,7 @@ def process_frame_loop(
                 right_timestamp_s,
                 right_frame,
             )
-            if ENABLE_RIGHT_EYE
+            if right_enabled
             else None
         )
 
@@ -515,11 +557,20 @@ def process_frame_loop(
         )
 
         gaze = gaze_estimator.estimate(left_estimate, right_estimate)
+        if playback is not None:
+            # The recordings contain no ArUco pose. Display the measured directions
+            # from a fixed head pose in the 3D viewer.
+            log_live_gaze_vectors(
+                gaze_log_path, left_direction, right_direction,
+                0.0, 0.0, 1400.0, 180.0, 0.0, 0.0,
+                LEFT_EYE_OFFSET_FROM_ARUCO_MM, RIGHT_EYE_OFFSET_FROM_ARUCO_MM,
+            )
 
         profiler.checkpoint("Gaze Point")
 
         # Track ArUco marker from base camera and log vectors
         base_display_frame = None
+        arm_snapshot = None
         if base_cap is not None and aruco_detector is not None:
             ok, base_frame = base_cap.read()
             if ok and base_frame is not None:
@@ -595,8 +646,8 @@ def process_frame_loop(
                                 (0, 255, 0),
                                 2,
                             )
-                            log_live_gaze_vectors(
-                                LIVE_GAZE_LOG_PATH,
+                            arm_snapshot = log_live_gaze_vectors(
+                                gaze_log_path,
                                 left_direction,
                                 right_direction,
                                 float(xyz[0]),
@@ -620,7 +671,7 @@ def process_frame_loop(
                     )
                     # Marker not currently visible in this frame
                     log_live_gaze_vectors(
-                        LIVE_GAZE_LOG_PATH,
+                        gaze_log_path,
                         left_direction,
                         right_direction,
                         float("nan"),
@@ -632,6 +683,10 @@ def process_frame_loop(
                         LEFT_EYE_OFFSET_FROM_ARUCO_MM,
                         RIGHT_EYE_OFFSET_FROM_ARUCO_MM,
                     )
+
+        if playback is None:
+            target, reason = arm_command_target(arm_snapshot)
+            write_arm_target_file(arm_target_path, target)
 
         if data_logger is not None:
             data_logger.log_frame(
@@ -647,44 +702,40 @@ def process_frame_loop(
 
         left_output = (
             create_output_frame(
-                left_frame, "Left eye", resolve_roi(LEFT_ROI, left_frame), left_pupil, left_estimate, gaze
+                left_frame, "Left eye", left_roi, left_pupil, left_estimate, gaze
             )
-            if ENABLE_LEFT_EYE
+            if left_enabled
             else None
         )
         right_output = (
             create_output_frame(
-                right_frame, "Right eye", resolve_roi(RIGHT_ROI, right_frame), right_pupil, right_estimate, gaze
+                right_frame, "Right eye", right_roi, right_pupil, right_estimate, gaze
             )
-            if ENABLE_RIGHT_EYE
+            if right_enabled
             else None
         )
 
         profiler.checkpoint("Visual Output")
 
         # Conditional to enable/disable text output depending on preset
-        if TEXT_OUTPUT:
-            if ENABLE_LEFT_EYE:
+        if TEXT_OUTPUT and playback is None:
+            if left_enabled:
                 print_frame_features("left", timestamp_s, left_estimate)
-            if ENABLE_RIGHT_EYE:
+            if right_enabled:
                 print_frame_features("right", timestamp_s, right_estimate)
             print_gaze_vectors(timestamp_s, left_direction, right_direction)
             print_gaze_point(timestamp_s, gaze)
 
         # To make windows resizeable and lock aspect ratio
-        if ENABLE_LEFT_EYE:
-            cv2.namedWindow("Left Eye", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
-        if ENABLE_RIGHT_EYE:
-            cv2.namedWindow("Right Eye", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
         if base_display_frame is not None:
             cv2.namedWindow("Base Camera ArUco Tracker", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 
         profiler.clear()
 
         # Show each output eye window
-        if ENABLE_LEFT_EYE:
+        if left_enabled:
             cv2.imshow("Left Eye", left_output)
-        if ENABLE_RIGHT_EYE:
+        if right_enabled:
             cv2.imshow("Right Eye", right_output)
         if base_display_frame is not None:
             cv2.imshow("Base Camera ArUco Tracker", base_display_frame)
@@ -711,13 +762,44 @@ def process_frame_loop(
 
         profiler.checkpoint("Window Display")
 
-        # Move Robotic Arm if user presses 'g'
-        if key & 0xFF == ord("g") and (gaze.point_mm is not None):
-            goToPoint(*gaze.point_mm,d,h,o) 
-            print("Went to point")
-            
+        # Only command a target computed from the current frame's marker pose.
+        if playback is None and key & 0xFF == ord("g"):
+            if target is None:
+                print(f"No arm target: {reason}.")
+            else:
+                try:
+                    sent = send_arm_target_file(arm_target_path)
+                except (OSError, ValueError) as error:
+                    print(f"Arm target could not be sent: {error}")
+                else:
+                    if sent is None:
+                        print("Arm serial connection unavailable.")
+                    else:
+                        print(f"Sent arm target (in): {sent}")
+
         profiler.end()
 
 
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--playback", nargs=2, metavar=("LEFT", "RIGHT"), type=Path,
+                        help="replay two recorded eye videos with a fixed 3D viewer pose")
+    for side in ("left", "right"):
+        parser.add_argument(f"--{side}-rotation", choices=VALID_ROTATIONS, default="none")
+        parser.add_argument(f"--{side}-roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
+    args = parser.parse_args()
+    if args.playback:
+        for path in args.playback:
+            if not path.is_file():
+                parser.error(f"eye video does not exist: {path}")
+        for side in ("left", "right"):
+            roi = getattr(args, f"{side}_roi")
+            if roi is not None:
+                setattr(args, f"{side}_roi", tuple(roi))
+        run_pipeline(playback=args)
+    else:
+        run_pipeline()
+
+
 if __name__ == "__main__":
-    run_pipeline()
+    main()

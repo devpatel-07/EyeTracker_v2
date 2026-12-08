@@ -7,8 +7,7 @@ import time
 import cv2
 import numpy as np
 
-
-PYE3D_REFERENCE_EYE_RADIUS_MM = 10.392304845413264
+from calibration import _ellipse_points
 
 
 # Stores pye3d eye model outputs - data class
@@ -87,9 +86,9 @@ def _opencv_ellipse(value):
     return center, axes, angle
 
 
-# Converts corrected pupil ellipse into pye3d input format - function
+# Converts a pupil ellipse already in model image coordinates to pye3d format.
 
-def _pye3d_ellipse(ellipse, width, height, principal_x, principal_y):
+def _pye3d_ellipse(ellipse):
     try:
         (center_x, center_y), (axis_0, axis_1), angle = ellipse
         center_x, center_y, axis_0, axis_1, angle = map(
@@ -107,53 +106,17 @@ def _pye3d_ellipse(ellipse, width, height, principal_x, principal_y):
         axis_0, axis_1 = axis_1, axis_0
         angle += 90.0
 
-    model_center = (
-        center_x + width / 2.0 - principal_x,
-        center_y + height / 2.0 - principal_y,
-    )
     return {
-        "center": model_center,
+        "center": (center_x, center_y),
         "axes": (axis_0, axis_1),
         "angle": angle % 180.0,
     }
 
 
-# Converts pye3d projected image coordinates back to processed frame coordinates - function
-
-def _projected_point_to_processed(point, width, height, principal_x, principal_y):
-    point = _finite_point(point)
-    if point is None:
-        return None
-    return (
-        point[0] - width / 2.0 + principal_x,
-        point[1] - height / 2.0 + principal_y,
-    )
-
-
-def _projected_ellipse_to_processed(
-    ellipse,
-    width,
-    height,
-    principal_x,
-    principal_y,
-):
-    if ellipse is None:
-        return None
-    center, axes, angle = ellipse
-    center = _projected_point_to_processed(
-        center,
-        width,
-        height,
-        principal_x,
-        principal_y,
-    )
-    return (center, axes, angle) if center is not None else None
-
-
 # Creates one pye3d eye model estimator - class
 
 class EyeModelEstimator:
-    def __init__(self, calibration, min_confidence, eye_radius_mm):
+    def __init__(self, calibration, min_confidence):
         try:
             from pye3d.detector_3d import CameraModel, Detector3D, DetectorMode
         except ImportError as error:
@@ -172,15 +135,17 @@ class EyeModelEstimator:
         self.fy = float(matrix[1, 1])
         self.cx = float(matrix[0, 2])
         self.cy = float(matrix[1, 2])
+        self.focal_length = (self.fx + self.fy) / 2.0
+        self.model_scale = self.focal_length / np.array([self.fx, self.fy])
+        self.model_origin = np.array([self.width / 2.0, self.height / 2.0])
+        self.principal_point = np.array([self.cx, self.cy])
+        self.frame_maps = calibration.centered_remap(self.focal_length)
         self.min_confidence = float(min_confidence)
-        self.scale = float(eye_radius_mm) / PYE3D_REFERENCE_EYE_RADIUS_MM
         if not 0.0 <= self.min_confidence <= 1.0:
             raise ValueError("minimum confidence must be between zero and one")
-        if not math.isfinite(self.scale) or self.scale <= 0:
-            raise ValueError("eye radius must be finite and positive")
 
         camera = CameraModel(
-            focal_length=(self.fx + self.fy) / 2.0,
+            focal_length=self.focal_length,
             resolution=(self.width, self.height),
         )
         self.detector = Detector3D(
@@ -191,6 +156,33 @@ class EyeModelEstimator:
             long_term_mode=DetectorMode.blocking,
         )
         self.last_timestamp = None
+        self.last_ellipse = None
+
+    def reset(self):
+        self.detector.reset()
+        self.last_timestamp = None
+        self.last_ellipse = None
+
+    def _is_geometric_outlier(self, ellipse, timestamp_s):
+        if self.last_ellipse is None:
+            return False
+        elapsed = timestamp_s - self.last_timestamp
+        # Let the detector reacquire after a blink or a sustained position change.
+        if elapsed > 0.25:
+            return False
+        (x, y), (minor, major), angle = ellipse
+        (last_x, last_y), (last_minor, last_major), last_angle = self.last_ellipse
+        if math.hypot(x - last_x, y - last_y) > 0.35 * last_major + 2200 * elapsed:
+            return True
+        if max(major / last_major, last_major / major) > 1.45 + 3 * elapsed:
+            return True
+        if max(minor / last_minor, last_minor / minor) > 1.8 + 5 * elapsed:
+            return True
+        # Angle from a nearly circular contour is poorly defined.
+        angle_change = abs((angle - last_angle + 90) % 180 - 90)
+        return max(minor / major, last_minor / last_major) < 0.75 and (
+            angle_change > 45 + 360 * elapsed
+        )
 
     def _empty(
         self,
@@ -240,13 +232,16 @@ class EyeModelEstimator:
         if grayscale.dtype != np.uint8:
             raise ValueError("full processed grayscale frame must use uint8 pixels")
 
-        ellipse = _pye3d_ellipse(
-            corrected_ellipse,
-            self.width,
-            self.height,
-            self.cx,
-            self.cy,
-        )
+        points = (_ellipse_points(corrected_ellipse, 72) - self.principal_point)
+        points = points * self.model_scale + self.model_origin
+        model_ellipse = cv2.fitEllipse(points.astype(np.float32))
+        ellipse = _pye3d_ellipse(model_ellipse)
+        x, y = ellipse["center"]
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            return self._empty(pupil_confidence, "pupil outside camera model")
+        geometry = (ellipse["center"], ellipse["axes"], ellipse["angle"])
+        if self._is_geometric_outlier(geometry, timestamp_s):
+            return self._empty(pupil_confidence, "pupil geometry outlier")
         datum = {
             "ellipse": ellipse,
             "diameter": ellipse["axes"][1],
@@ -261,13 +256,15 @@ class EyeModelEstimator:
         }
 
         started = time.perf_counter()
+        model_frame = cv2.remap(grayscale, *self.frame_maps, cv2.INTER_LINEAR)
         raw = self.detector.update_and_detect(
             datum,
-            grayscale,
+            model_frame,
             apply_refraction_correction=False,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self.last_timestamp = timestamp_s
+        self.last_ellipse = geometry
         if not isinstance(raw, dict):
             return self._empty(pupil_confidence, "pye3d warming", elapsed_ms)
 
@@ -306,52 +303,31 @@ class EyeModelEstimator:
             )
 
         projected_sphere = _opencv_ellipse(raw.get("projected_sphere"))
-        projected_sphere = _projected_ellipse_to_processed(
-            projected_sphere,
-            self.width,
-            self.height,
-            self.cx,
-            self.cy,
-        )
-        projected_eye = projected_sphere[0] if projected_sphere is not None else None
-        projected_pupil = _projected_point_to_processed(
-            raw.get("location"),
-            self.width,
-            self.height,
-            self.cx,
-            self.cy,
-        )
-
-        display_sphere = (
-            self.calibration.distort_ellipse(projected_sphere)
-            if projected_sphere is not None
-            else None
-        )
-        if projected_eye is not None:
-            display_eye = tuple(
-                float(value)
-                for value in self.calibration.distort_points([projected_eye])[0]
+        display_sphere = None
+        if projected_sphere is not None:
+            points = (_ellipse_points(projected_sphere, 72) - self.model_origin)
+            points = points / self.model_scale + self.principal_point
+            display_sphere = cv2.fitEllipse(
+                self.calibration.distort_points(points).astype(np.float32)
             )
-        else:
-            display_eye = None
-        if projected_pupil is not None:
-            display_pupil = tuple(
-                float(value)
-                for value in self.calibration.distort_points([projected_pupil])[0]
-            )
-        else:
-            display_pupil = None
+        # Project the actual 3D centers used by the unit gaze vector.
+        normalized = np.array([
+            (x / z, y / z) for x, y, z in (eye_center, pupil_center)
+        ])
+        display_eye, display_pupil = self.calibration.distort_points(
+            normalized * (self.fx, self.fy) + self.principal_point
+        )
 
         return EyeModelEstimate(
             ready=True,
-            eye_center_mm=tuple(value * self.scale for value in eye_center),
-            pupil_center_mm=tuple(value * self.scale for value in pupil_center),
-            pupil_diameter_mm=pupil_diameter * self.scale,
+            eye_center_mm=eye_center,
+            pupil_center_mm=pupil_center,
+            pupil_diameter_mm=pupil_diameter,
             pupil_confidence=float(pupil_confidence),
             model_confidence=model_confidence,
             update_time_ms=float(elapsed_ms),
             projected_eye_sphere=display_sphere,
-            projected_eye_center=display_eye,
-            projected_pupil_center=display_pupil,
+            projected_eye_center=tuple(display_eye),
+            projected_pupil_center=tuple(display_pupil),
             status="ready",
         )

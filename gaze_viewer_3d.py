@@ -102,6 +102,7 @@ class Viewer:
         self.target = np.array([0.0, 0.0, 900.0])
         self.drag = None
         self.focal = 1150.0
+        self.up = np.array([0.0, -1.0, 0.0])  # world 'up' for the orbit camera (camera frame: -y)
         self.static = None
         self.static_key = None
 
@@ -116,7 +117,7 @@ class Viewer:
         eye = self.eye_pos()
         fwd = self.target - eye
         fwd /= np.linalg.norm(fwd)
-        right = np.cross(fwd, np.array([0.0, -1.0, 0.0]))
+        right = np.cross(fwd, self.up)
         right /= np.linalg.norm(right)
         down = np.cross(fwd, right)
         rot = np.stack([right, down, fwd])

@@ -274,6 +274,26 @@ class CameraCalibration:
         corrected = self.undistort_points(_ellipse_points(ellipse, samples))
         return cv2.fitEllipse(corrected.astype(np.float32).reshape(-1, 1, 2))
 
+    def centered_remap(self, focal_length):
+        """Map pye3d's centered, square-pixel image back into the processed frame."""
+        width, height = self.video_size
+        (cx, cy), = self.processed_to_raw_points([(width / 2, height / 2)])
+        centered_camera = np.array([
+            [focal_length, 0.0, cx],
+            [0.0, focal_length, cy],
+            [0.0, 0.0, 1.0],
+        ])
+        map_x, map_y = cv2.initUndistortRectifyMap(
+            self.raw_camera_matrix, self.distortion_coefficients, None,
+            centered_camera, self.raw_image_size, cv2.CV_32FC1,
+        )
+        turns = _ROTATION_QUARTER_TURNS[self.processed_rotation]
+        raw_points = np.column_stack((
+            np.rot90(map_x, -turns).ravel(), np.rot90(map_y, -turns).ravel(),
+        ))
+        processed = self.raw_to_processed_points(raw_points).reshape(height, width, 2)
+        return cv2.convertMaps(processed.astype(np.float32), None, cv2.CV_16SC2)
+
     def distort_ellipse(self, ellipse, samples=72):
         if ellipse is None:
             return None

@@ -10,6 +10,16 @@ import torch.nn as nn
 from torch.torch_version import TorchVersion
 
 
+# Fixed image scale for the 1920×1080 eye-camera setup. Enlarging an ROI
+# exposes more of this image to the detector without shrinking the pupil.
+DETECTION_SCALE = 192.0 / 698.0
+# Near-round pupils in the reference recordings have a ~225 px major axis.
+# At a nominal 4 mm, that is ~56 px/mm. Bound a 2–8 mm pupil and
+# allow a minor/major ratio down to 0.35 at the lower end.
+MIN_PUPIL_AREA_PX = 3500
+MAX_PUPIL_AREA_PX = 160000
+
+
 class _ConvBlock(nn.Module):
     def __init__(self, input_channels, output_channels):
         super().__init__()
@@ -65,27 +75,61 @@ class PupilObservation:
     confidence: float
 
 
-# Converts ROI to grayscale and resizes image for TinyUNet - function
-
-def prepare_tinyunet_input(roi, input_size, device):
-    if roi.ndim == 3:
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    elif roi.ndim == 2:
-        gray = roi
-    else:
-        raise ValueError("pupil ROI must be a grayscale or BGR image")
-    resized = cv2.resize(gray, input_size, interpolation=cv2.INTER_AREA)
-    tensor = torch.from_numpy(resized.astype(np.float32) / 255.0)
-    return tensor[None, None].to(device)
+def _tile_positions(length, tile_size):
+    last = length - tile_size
+    step = max(1, 3 * tile_size // 4)
+    return [*range(0, last, step), last]
 
 
-# Runs TinyUNet and generates probability map - function
+def generate_probability_map(model, frame, roi, input_size, device):
+    """Run overlapping model tiles on a fixed grid in camera-frame coordinates."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    height, width = gray.shape
+    scaled_width = max(1, round(width * DETECTION_SCALE))
+    scaled_height = max(1, round(height * DETECTION_SCALE))
+    scaled = cv2.resize(gray, (scaled_width, scaled_height), interpolation=cv2.INTER_AREA)
+    tile_width, tile_height = input_size
+    pad_x = max(0, tile_width - scaled_width)
+    pad_y = max(0, tile_height - scaled_height)
+    scaled = cv2.copyMakeBorder(
+        scaled, pad_y // 2, pad_y - pad_y // 2, pad_x // 2, pad_x - pad_x // 2,
+        cv2.BORDER_REPLICATE,
+    )
 
-def generate_probability_map(model, tensor, roi_size):
+    x, y, roi_width, roi_height = roi
+    # Include interpolation neighbors so the ROI cannot change predictions at its edge.
+    left = x * scaled_width / width + pad_x // 2 - 1
+    top = y * scaled_height / height + pad_y // 2 - 1
+    right = (x + roi_width) * scaled_width / width + pad_x // 2 + 1
+    bottom = (y + roi_height) * scaled_height / height + pad_y // 2 + 1
+    positions = [
+        (tx, ty)
+        for ty in _tile_positions(scaled.shape[0], tile_height)
+        for tx in _tile_positions(scaled.shape[1], tile_width)
+        if tx < right and tx + tile_width > left and ty < bottom and ty + tile_height > top
+    ]
+    tiles = np.stack([
+        scaled[ty:ty + tile_height, tx:tx + tile_width] for tx, ty in positions
+    ])
+    tensor = torch.from_numpy(tiles.astype(np.float32) / 255.0)[:, None].to(device)
     with torch.inference_mode():
-        probabilities = torch.sigmoid(model(tensor))
-    probability = probabilities[0, 0].cpu().numpy()
-    return cv2.resize(probability, roi_size, interpolation=cv2.INTER_LINEAR)
+        probabilities = torch.sigmoid(model(tensor))[:, 0].cpu().numpy()
+
+    # Give predictions near the center of each tile more weight.
+    weights_x = np.maximum(np.hanning(tile_width), 0.02)
+    weights_y = np.maximum(np.hanning(tile_height), 0.02)
+    weights = np.outer(weights_y, weights_x).astype(np.float32)
+    total = np.zeros(scaled.shape, dtype=np.float32)
+    coverage = np.zeros_like(total)
+    for (tx, ty), probability in zip(positions, probabilities):
+        region = np.s_[ty:ty + tile_height, tx:tx + tile_width]
+        total[region] += probability * weights
+        coverage[region] += weights
+    np.divide(total, coverage, out=total, where=coverage > 0)
+    unpadded = total[pad_y // 2:pad_y // 2 + scaled_height,
+                     pad_x // 2:pad_x // 2 + scaled_width]
+    full_probability = cv2.resize(unpadded, (width, height), interpolation=cv2.INTER_LINEAR)
+    return full_probability[y:y + roi_height, x:x + roi_width]
 
 
 # Converts probability map into binary pupil mask using confidence threshold - function
@@ -96,22 +140,22 @@ def create_pupil_mask(probability, threshold):
 
 # Finds pupil contours and removes contours outside expected pupil size - function
 
-def select_pupil_contour(mask, min_area_ratio=0.002, max_area_ratio=0.35):
+def select_pupil_contours(mask, minimum_area, maximum_area):
     contours, _ = cv2.findContours(
         mask,
         cv2.RETR_EXTERNAL,
         cv2.CHAIN_APPROX_NONE,
     )
-    roi_area = int(mask.shape[0] * mask.shape[1])
-    minimum_area = max(20.0, roi_area * float(min_area_ratio))
-    maximum_area = roi_area * float(max_area_ratio)
-    candidates = [
-        contour
-        for contour in contours
-        if len(contour) >= 5
-        and minimum_area <= cv2.contourArea(contour) <= maximum_area
-    ]
-    return max(candidates, key=cv2.contourArea) if candidates else None
+    height, width = mask.shape
+    candidates = []
+    for contour in contours:
+        if len(contour) < 5 or not minimum_area <= cv2.contourArea(contour) <= maximum_area:
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        # A contour cut off by the crop cannot give a reliable pupil ellipse.
+        if x > 0 and y > 0 and x + w < width and y + h < height:
+            candidates.append(contour)
+    return candidates
 
 
 # Fits ellipse to selected pupil contour - function
@@ -151,15 +195,17 @@ class PupilDetector:
         device,
         mask_threshold,
         input_size=(320, 192),
-        min_area_ratio=0.002,
-        max_area_ratio=0.35,
+        min_area_px=MIN_PUPIL_AREA_PX,
+        max_area_px=MAX_PUPIL_AREA_PX,
     ):
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
         self.input_size = tuple(int(value) for value in input_size)
         self.mask_threshold = float(mask_threshold)
-        self.min_area_ratio = float(min_area_ratio)
-        self.max_area_ratio = float(max_area_ratio)
+        self.min_area_px = float(min_area_px)
+        self.max_area_px = float(max_area_px)
+        if not 0 < self.min_area_px <= self.max_area_px < float("inf"):
+            raise ValueError("pupil area limits must be finite and positive")
         if len(self.input_size) != 2 or any(value <= 0 for value in self.input_size):
             raise ValueError("TinyUNet input dimensions must be positive")
         if not 0.0 <= self.mask_threshold <= 1.0:
@@ -183,30 +229,17 @@ class PupilDetector:
                 f"ROI {roi_rect} does not fit frame {(frame_width, frame_height)}"
             )
 
-        roi = frame[y:y + height, x:x + width]
-        tensor = prepare_tinyunet_input(roi, self.input_size, self.device)
         probability = generate_probability_map(
-            self.model,
-            tensor,
-            (width, height),
+            self.model, frame, (x, y, width, height), self.input_size, self.device,
         )
         mask = create_pupil_mask(probability, self.mask_threshold)
-        contour = select_pupil_contour(
-            mask,
-            self.min_area_ratio,
-            self.max_area_ratio,
-        )
-        if contour is None:
-            return PupilObservation(None, True, 0.0)
-
-        local_ellipse, full_ellipse = fit_pupil_ellipse(contour, (x, y))
-        confidence = calculate_pupil_confidence(
-            probability,
-            mask,
-            contour,
-            local_ellipse,
-        )
-        return PupilObservation(full_ellipse, False, confidence)
+        best = PupilObservation(None, True, 0.0)
+        for contour in select_pupil_contours(mask, self.min_area_px, self.max_area_px):
+            local_ellipse, full_ellipse = fit_pupil_ellipse(contour, (x, y))
+            confidence = calculate_pupil_confidence(probability, mask, contour, local_ellipse)
+            if confidence > best.confidence:
+                best = PupilObservation(full_ellipse, False, confidence)
+        return best
 
 
 # Loads TinyUNet checkpoint and warms model before Frame Loop - function

@@ -1,6 +1,13 @@
+import argparse
 import atexit
+import math
+from pathlib import Path
+import sys
+from tempfile import NamedTemporaryFile
 import time
-from coord_convert import convert_coords
+from coord_convert import format_arm_target_inches
+
+ARM_TARGET_PATH = Path(__file__).resolve().with_name("arm_target.txt")
 
 try:
     import serial
@@ -40,13 +47,63 @@ def close_connection():
 
 atexit.register(close_connection)
 
-def goToPoint(gx, gy, gz, d, h, o):
+def goToPoint(x_in, y_in, z_in):
+    """Send an already converted arm-basis point in inches."""
+    message = format_arm_target_inches((x_in, y_in, z_in))
     ser = open_connection()
     if ser is None:
-        return
-    x, y, z = convert_coords(gx, gy, gz, d, h, o)
-    message = f"{x}, {y}, {z}\n"
-    ser.write(message.encode())
+        return False
+    ser.write((message + "\n").encode("ascii"))
 
     # Waits until the whole message has been sent
     ser.flush()
+    return True
+
+
+def write_arm_target_file(path, target_in):
+    """Publish a single XYZ line, or an empty file when there is no target."""
+    path = Path(path)
+    line = "" if target_in is None else format_arm_target_inches(target_in) + "\n"
+    # Readers see a complete snapshot while the live pipeline updates it.
+    output = NamedTemporaryFile(mode="w", encoding="ascii", dir=path.parent, delete=False)
+    temporary_path = Path(output.name)
+    try:
+        with output:
+            output.write(line)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def send_arm_target_file(path=ARM_TARGET_PATH):
+    """Send the file's XYZ in arm-frame inches, returning the sent line."""
+    text = Path(path).read_text(encoding="ascii").strip()
+    if not text:
+        raise ValueError("no valid arm target in the file")
+    try:
+        x, y, z = (float(field) for field in text.split(","))
+        if not all(math.isfinite(value) for value in (x, y, z)):
+            raise ValueError
+    except ValueError as error:
+        raise ValueError("expected one comma-separated line with three finite XYZ values") from error
+    return format_arm_target_inches((x, y, z)) if goToPoint(x, y, z) else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Send XYZ in arm-frame inches from a text file.")
+    parser.add_argument("target_file", nargs="?", type=Path, default=ARM_TARGET_PATH)
+    args = parser.parse_args()
+    try:
+        sent = send_arm_target_file(args.target_file)
+    except (OSError, ValueError) as error:
+        print(f"Arm target could not be sent: {error}", file=sys.stderr)
+        return 1
+    if sent is None:
+        print("Arm serial connection unavailable.", file=sys.stderr)
+        return 1
+    print(f"Sent arm target (in): {sent}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

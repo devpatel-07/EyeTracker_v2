@@ -137,8 +137,7 @@ def draw_pupil_ellipse(frame, pupil_observation):
         )
 
 
-# Displays pye3d features onto output frame. This includes a dot at the eye center projected onto the 2d frame. A circle with 12 mm radius
-# around the eye center. A ray with twice the length from the eye center to pupil center to visualize the gaze vector - function
+# Draws the model's projected sphere, 3D eye and pupil centers, and the 2D gaze indicator.
 
 def draw_pye3d_features(frame, estimate):
     if not estimate.ready:

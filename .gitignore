@@ -8,8 +8,8 @@ __pycache__/
 # Reference Files
 ml_training/
 eye_data.csv
-left_eye.mp4
-right_eye.mp4
+/arm_target.txt
+*.mp4
 
 # Local test files
 stream_video.py

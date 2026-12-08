@@ -185,8 +185,12 @@ class VideoFileSource:
 
     def preview_frame(self):
         frame = read_first_frame(self.capture, self.side)
-        reset_video(self.capture, self.side)
+        self.rewind()
         return unmirror_frame(frame, self.flip)
+
+    def rewind(self):
+        reset_video(self.capture, self.side)
+        self.frame_index = 0
 
     def release(self):
         self.capture.release()

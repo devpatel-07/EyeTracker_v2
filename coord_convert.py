@@ -2,9 +2,58 @@ import math
 import numpy as np
 
 
+MM_PER_IN = 25.4
+CAMERA_TILT_DEG = 40.0
+# Position of the camera optical center in the arm basis. Set this to the
+# measured mounting offset before using the preview coordinates on hardware.
+CAMERA_OFFSET_IN = np.array([0.0, 0.0, 0.0])
+
+
 # Convert mm to inches
 def mm2in(mm):
-    return mm / 25.4
+    return mm / MM_PER_IN
+
+
+def camera_rotation(tilt_deg):
+    """Map camera x-right, y-down, z-forward axes into the arm basis."""
+    tilt = math.radians(tilt_deg)
+    c, s = math.cos(tilt), math.sin(tilt)
+    return np.column_stack(([0.0, 1.0, 0.0], [s, 0.0, -c], [c, 0.0, s]))
+
+
+def camera_point_to_arm_inches(point_mm):
+    """Express a camera-frame XYZ point in inches relative to the arm origin."""
+    return camera_rotation(CAMERA_TILT_DEG) @ mm2in(np.asarray(point_mm, dtype=float)) + CAMERA_OFFSET_IN
+
+
+def camera_direction_to_arm(direction):
+    """Express a camera-frame direction as a unit vector in the arm basis."""
+    vector = camera_rotation(CAMERA_TILT_DEG) @ np.asarray(direction, dtype=float)
+    length = np.linalg.norm(vector)
+    return vector / length if math.isfinite(length) and length > 1e-9 else None
+
+
+def arm_gaze_target_inches(head_in, direction, max_reach_in):
+    """Intersect the forward gaze ray with the viewer's arm-frame z=0 plane."""
+    if direction[2] >= -1e-6:
+        return None, "gaze does not point down toward the circle"
+    distance = -head_in[2] / direction[2]
+    if distance < 0:
+        return None, "gaze meets the plane behind the head"
+    point = head_in + distance * direction
+    point[2] = 0.0
+    radius = math.hypot(point[0], point[1])
+    if radius > max_reach_in:
+        return None, f"gaze lands outside the circle ({radius:.1f} in from the arm)"
+    return point, f"gaze meets the xy circle, {radius:.1f} in from the arm, {distance:.1f} in from the head"
+
+
+def format_arm_target_inches(point_in):
+    """Format an arm-basis point for the firmware's XYZ parser."""
+    x, y, z = (float(value) for value in point_in)
+    if not all(math.isfinite(value) for value in (x, y, z)):
+        raise ValueError("arm target must have finite XYZ coordinates")
+    return f"{x:.6f}, {y:.6f}, {z:.6f}"
 
 
 # Convert gaze point to reach point for arm (old)
@@ -231,12 +280,18 @@ def log_live_gaze_vectors(
         f.write(line)
         f.flush()
 
-    return {
-        "left_vector_head": left_vector_head,
-        "right_vector_head": right_vector_head,
-        "left_vector_cam": left_cam if left_vector_head is not None else None,
-        "right_vector_cam": right_cam if right_vector_head is not None else None,
-        "left_origin_cam_mm": left_origin_cam,
-        "right_origin_cam_mm": right_origin_cam,
-        "aruco_pos_mm": (x_mm, y_mm, z_mm),
+    # Use the same precision as the viewer's log when consuming this frame in-process.
+    fields = {
+        "left_vector_head": lh_str,
+        "right_vector_head": rh_str,
+        "left_vector_cam": lc_str,
+        "right_vector_cam": rc_str,
+        "left_origin_cam_mm": left_origin_str,
+        "right_origin_cam_mm": right_origin_str,
+        "aruco_pos_mm": aruco_pos_str,
     }
+    snapshot = {}
+    for name, encoded in fields.items():
+        values = None if encoded == "None" else tuple(map(float, encoded.split(",")))
+        snapshot[name] = values if values is not None and all(map(math.isfinite, values)) else None
+    return snapshot
